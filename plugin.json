@@ -1,0 +1,14 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "work.voice",
+	"version": "0.1.0",
+	"title": "Voice",
+	"description": "Composer dictation, realtime voice conversation, per-session voice & language sync, and answer read-aloud.",
+	"requires": [
+		"pi.harness",
+		"pi.preferences",
+		"pi.sessions",
+		"pi.sign-in",
+		"pi.transcript"
+	]
+}
