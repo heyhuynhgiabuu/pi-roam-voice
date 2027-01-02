@@ -129,7 +129,14 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 				touchFocus += 1;
 			},
 		});
-		touchEngine.processCaptureFrame(loud, 16_000);
+		for (let i = 0; i < 5; i++) {
+			now += 20;
+			touchEngine.processCaptureFrame(quiet, 16_000);
+		}
+		for (let i = 0; i < 8; i++) {
+			now += 20;
+			touchEngine.processCaptureFrame(loud, 16_000);
+		}
 		touchEngine.toggleDictate({
 			insert: (text) => touchInserted.push(text),
 			focus: () => {
@@ -423,6 +430,7 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 	});
 
 	it("preserves Dictate STT error banner via #fail and resets botBusy if chat.send rejects", async () => {
+		let dt = 10_000;
 		const failingDictate = new ComposerVoiceEngine(
 			() => undefined,
 			() => makePrefs(),
@@ -430,13 +438,21 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 			() => {},
 			{
 				fetchFn: async () => new Response("upstream error", { status: 502 }),
+				now: () => dt,
 				isCoarsePointer: () => false,
 				headersFn: () => ({}),
 				openCapture: () => {},
 			},
 		);
 		failingDictate.toggleDictate({ insert: () => {}, focus: () => {} });
-		failingDictate.processCaptureFrame(new Float32Array(320).fill(0.01), 16_000);
+		for (let i = 0; i < 5; i++) {
+			dt += 20;
+			failingDictate.processCaptureFrame(new Float32Array(320).fill(0.0004), 16_000);
+		}
+		for (let i = 0; i < 8; i++) {
+			dt += 20;
+			failingDictate.processCaptureFrame(new Float32Array(320).fill(0.015), 16_000);
+		}
 		failingDictate.toggleDictate({ insert: () => {}, focus: () => {} });
 		await new Promise((r) => setTimeout(r, 20));
 		assert.equal(failingDictate.mode, "off");
@@ -495,6 +511,7 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 					reject(err);
 				});
 			});
+		let tt = 10_000;
 		const timedOutDictate = new ComposerVoiceEngine(
 			() => undefined,
 			() => makePrefs(),
@@ -502,6 +519,7 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 			() => {},
 			{
 				fetchFn: timeoutFetch,
+				now: () => tt,
 				isCoarsePointer: () => false,
 				headersFn: () => ({}),
 				openCapture: () => {},
@@ -509,7 +527,14 @@ describe("ComposerVoiceEngine state machine & guards", () => {
 			},
 		);
 		timedOutDictate.toggleDictate({ insert: () => {}, focus: () => {} });
-		timedOutDictate.processCaptureFrame(new Float32Array(320).fill(0.01), 16_000);
+		for (let i = 0; i < 5; i++) {
+			tt += 20;
+			timedOutDictate.processCaptureFrame(new Float32Array(320).fill(0.0004), 16_000);
+		}
+		for (let i = 0; i < 8; i++) {
+			tt += 20;
+			timedOutDictate.processCaptureFrame(new Float32Array(320).fill(0.015), 16_000);
+		}
 		timedOutDictate.toggleDictate({ insert: () => {}, focus: () => {} });
 		await new Promise((r) => setTimeout(r, 60));
 		assert.equal(timedOutDictate.mode, "off", "timed-out Dictate must exit cleanly instead of wedging");
@@ -2699,7 +2724,7 @@ describe("ComposerVoiceEngine B1-hybrid live barge-in", () => {
 				}
 			}
 
-			// 4. Hands-free VAD + "auto" bilingual STT query (?lang=vi, never ?lang=au!) with NO noisy commit earcon
+			// 4. Hands-free VAD + "auto" bilingual STT query (?lang=auto, never ?lang=au!) with NO noisy commit earcon
 			engine.handleViewSnapshot({ entries: [{ id: 1, model: [] }], docs: {} });
 			now += 1_500;
 			const earconsBeforeSpeech = audio.earconCount();
@@ -2715,8 +2740,8 @@ describe("ComposerVoiceEngine B1-hybrid live barge-in", () => {
 			assert.deepEqual(sent, ["Kiểm tra giúp tao"]);
 			assert.equal(audio.earconCount(), earconsBeforeSpeech, "routine silence commit must emit no commit earcon");
 			assert.ok(
-				sttUrls.some((u) => u.includes("lang=vi")) && !sttUrls.some((u) => u.includes("lang=au")),
-				`auto language must resolve to lang=vi, got: ${sttUrls.join(", ")}`,
+				sttUrls.some((u) => u.includes("lang=auto")) && !sttUrls.some((u) => u.includes("lang=au&") || u.endsWith("lang=au")),
+				`auto language must resolve to lang=auto, got: ${sttUrls.join(", ")}`,
 			);
 
 			// 5. Multi-round pi-durable handOver (changing taskId on every tool round with constant first & incrementing turns)
@@ -2992,5 +3017,499 @@ describe("ComposerVoiceEngine B1-hybrid live barge-in", () => {
 		} finally {
 			audio.restore();
 		}
+	});
+
+	it("runs Google-style continuous Dictate: auto-inserts phrases in order, captures overlaps, handles 3-tap/idle/cough, preserves ordered Retry queue, and supports Web Speech", async () => {
+		let t = 50_000;
+		const quietFrame = () => new Float32Array(320).fill(0.0003);
+		const loudFrame = () => new Float32Array(320).fill(0.02);
+		const feedQuiet = (eng: ComposerVoiceEngine, count: number) => {
+			for (let i = 0; i < count; i++) {
+				t += 20;
+				eng.processCaptureFrame(quietFrame(), 16_000);
+			}
+		};
+		const feedSpeech = (eng: ComposerVoiceEngine, count: number) => {
+			for (let i = 0; i < count; i++) {
+				t += 20;
+				eng.processCaptureFrame(loudFrame(), 16_000);
+			}
+		};
+
+		// 1. Overlapping Phrase 1 (in-flight STT) + Phrase 2 (captured concurrently) -> FIFO insert, mic stays open
+		const inserted: string[] = [];
+		const seenUrls: string[] = [];
+		let releasePhrase1: ((res: Response) => void) | undefined;
+		let finalIdx = 0;
+		const responses = ["Câu một", "Câu hai", "", "Ok"];
+
+		const engine = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs({ lang: "auto" }),
+			() => makeStatus(true, false),
+			() => {},
+			{
+				now: () => t,
+				isCoarsePointer: () => false,
+				headersFn: () => ({}),
+				openCapture: () => {},
+				dictateSilenceMs: 1_250,
+				dictateIdleTimeoutMs: 60_000,
+				fetchFn: async (input) => {
+					const url = String(input);
+					seenUrls.push(url);
+					if (url.includes("partial=1")) {
+						return new Response(JSON.stringify({ text: "đang nói…" }), { status: 200 });
+					}
+					const idx = finalIdx++;
+					if (idx === 0) {
+						return new Promise<Response>((resolve) => {
+							releasePhrase1 = resolve;
+						});
+					}
+					return new Response(JSON.stringify({ text: responses[idx] ?? "" }), { status: 200 });
+				},
+			},
+		);
+
+		engine.toggleDictate({ insert: (text) => inserted.push(text), focus: () => {} });
+		assert.equal(engine.mode, "dictate");
+		assert.equal(engine.phase, "listening");
+
+		// Speak Phrase 1 (300ms) + 1.3s pause -> Phrase 1 queued and in-flight
+		feedQuiet(engine, 5);
+		feedSpeech(engine, 15);
+		feedQuiet(engine, 66); // 1320ms > 1250ms silence threshold
+		assert.equal(engine.mode, "dictate", "mic must stay open after Phrase 1 auto-commits");
+		assert.equal(engine.phase, "transcribing");
+
+		// While Phrase 1 is STILL in-flight, user starts Phrase 2 -> MUST NOT drop audio and phase becomes "hearing"
+		feedSpeech(engine, 15);
+		assert.equal(engine.phase, "hearing", "speaking Phrase 2 while Phrase 1 transcribes must show hearing");
+		assert.equal(engine.caption, "", "starting Phrase 2 must clear Phrase 1 caption");
+		feedQuiet(engine, 66); // Phrase 2 queued behind Phrase 1
+
+		// Release Phrase 1 -> Phrase 1 and Phrase 2 insert strictly in FIFO order while Dictate stays open
+		releasePhrase1?.(new Response(JSON.stringify({ text: "Câu một" }), { status: 200 }));
+		await new Promise((r) => setTimeout(r, 30));
+		assert.deepEqual(inserted, ["Câu một", "Câu hai"]);
+		assert.equal(engine.mode, "dictate", "Dictate stays open ready for Phrase 3");
+		assert.equal(engine.phase, "listening");
+		assert.ok(seenUrls.some((u) => u.includes("lang=auto")), "final STT must forward lang=auto");
+
+		// 2. Empty / hallucinated phrase mid-dictation keeps Dictate open cleanly
+		feedSpeech(engine, 15);
+		feedQuiet(engine, 66);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(inserted, ["Câu một", "Câu hai"]);
+		assert.equal(engine.mode, "dictate", "empty/hallucinated phrase must not kill continuous Dictate");
+
+		// 3. Tap 2 during crisp short (<200ms) speech flushes without dropping "Ok" and stops cleanly
+		feedSpeech(engine, 6); // 120ms -> opens speechActive (<200ms minVoiced)
+		assert.equal(engine.phase, "hearing");
+		engine.toggleDictate({ insert: (text) => inserted.push(text), focus: () => {} });
+		assert.equal(engine.dictateDraining, true, "Tap 2 while speaking enters draining state immediately");
+		await new Promise((r) => setTimeout(r, 25));
+		assert.deepEqual(inserted, ["Câu một", "Câu hai", "Ok"]);
+		assert.equal(engine.mode, "off");
+		assert.equal(engine.dictateDraining, false);
+
+		// 4. Tap 2 while quiet stops immediately; Tap 3 while draining aborts immediately without Retry
+		let abortedInFlight = false;
+		const slowEngine = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs(),
+			() => makeStatus(true, false),
+			() => {},
+			{
+				now: () => t,
+				isCoarsePointer: () => false,
+				headersFn: () => ({}),
+				openCapture: () => {},
+				dictateIdleTimeoutMs: 60_000,
+				fetchFn: (_input, init) =>
+					new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => {
+							abortedInFlight = true;
+							const err = new Error("Aborted");
+							err.name = "AbortError";
+							reject(err);
+						});
+					}),
+			},
+		);
+		slowEngine.toggleDictate({ insert: () => {}, focus: () => {} });
+		slowEngine.toggleDictate({ insert: () => {}, focus: () => {} });
+		assert.equal(slowEngine.mode, "off", "Tap 2 while quiet stops immediately");
+
+		slowEngine.toggleDictate({ insert: (text) => inserted.push(text), focus: () => {} });
+		feedQuiet(slowEngine, 5);
+		feedSpeech(slowEngine, 8);
+		slowEngine.toggleDictate({ insert: (text) => inserted.push(text), focus: () => {} }); // Tap 2 -> draining
+		assert.equal(slowEngine.dictateDraining, true);
+		assert.equal(slowEngine.phase, "transcribing");
+		slowEngine.toggleDictate({ insert: (text) => inserted.push(text), focus: () => {} }); // Tap 3 -> abort
+		await new Promise((r) => setTimeout(r, 15));
+		assert.equal(abortedInFlight, true, "Tap 3 while draining must abort in-flight STT");
+		assert.equal(slowEngine.mode, "off");
+		assert.equal(slowEngine.canRetryDictate, false);
+
+		// 5. Ordered Zero-Loss Retry Queue: Phrase 1 fails while Phrase 2 queued & Phrase 3 active -> preserves [1, 2, 3];
+		//    if retry succeeds on 1 and fails on 2 -> preserves ONLY [2, 3] with zero double-insert!
+		const retryInserted: string[] = [];
+		let failPhrase1 = true;
+		let failPhrase2Once = true;
+		let releaseFirstAttempt: ((res: Response) => void) | undefined;
+		let retryCall = 0;
+
+		const retryEngine = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs({ lang: "auto" }),
+			() => makeStatus(true, false),
+			() => {},
+			{
+				now: () => t,
+				isCoarsePointer: () => false,
+				headersFn: () => ({}),
+				openCapture: () => {},
+				dictateSilenceMs: 1_250,
+				dictateIdleTimeoutMs: 60_000,
+				fetchFn: async (input) => {
+					if (String(input).includes("partial=1")) {
+						return new Response(JSON.stringify({ text: "" }), { status: 200 });
+					}
+					if (failPhrase1) {
+						failPhrase1 = false;
+						return new Promise<Response>((resolve) => {
+							releaseFirstAttempt = resolve;
+						});
+					}
+					retryCall += 1;
+					if (retryCall === 1) return new Response(JSON.stringify({ text: "Một" }), { status: 200 });
+					if (retryCall === 2 && failPhrase2Once) {
+						failPhrase2Once = false;
+						return new Response("upstream 502", { status: 502 });
+					}
+					if (retryCall === 3) return new Response(JSON.stringify({ text: "Hai" }), { status: 200 });
+					return new Response(JSON.stringify({ text: "Ba" }), { status: 200 });
+				},
+			},
+		);
+
+		retryEngine.toggleDictate({ insert: (text) => retryInserted.push(text), focus: () => {} });
+		feedQuiet(retryEngine, 5);
+		feedSpeech(retryEngine, 15);
+		feedQuiet(retryEngine, 66); // Phrase 1 in-flight
+		feedSpeech(retryEngine, 15);
+		feedQuiet(retryEngine, 66); // Phrase 2 queued behind Phrase 1
+		feedSpeech(retryEngine, 10); // Phrase 3 mid-speech (#vad.speechActive === true)
+
+		// Now Phrase 1 fails with 502 -> must preserve [1, 2, 3]
+		releaseFirstAttempt?.(new Response("gateway error", { status: 502 }));
+		await new Promise((r) => setTimeout(r, 25));
+		assert.equal(retryEngine.mode, "off");
+		assert.equal(retryEngine.phase, "error");
+		assert.equal(retryEngine.canRetryDictate, true);
+		assert.deepEqual(retryInserted, []);
+
+		// First retry: Phrase 1 succeeds ("Một"), Phrase 2 fails -> keeps ONLY [2, 3]
+		retryEngine.retryDictate();
+		await new Promise((r) => setTimeout(r, 30));
+		assert.deepEqual(retryInserted, ["Một"]);
+		assert.equal(retryEngine.mode, "off");
+		assert.equal(retryEngine.phase, "error");
+		assert.equal(retryEngine.canRetryDictate, true);
+
+		// Split-pane registry priority: actively dictating sibling beats sticky Retry banner
+		const sibling = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs(),
+			() => makeStatus(true, false),
+			() => {},
+			{ now: () => t, isCoarsePointer: () => false, headersFn: () => ({}), openCapture: () => {}, dictateIdleTimeoutMs: 60_000 },
+		);
+		const sharedKey = "split-retry#1";
+		const unregA = voiceEngineRegistry.register(sharedKey, retryEngine);
+		const unregB = voiceEngineRegistry.register(sharedKey, sibling);
+		assert.equal(voiceEngineRegistry.get(sharedKey), retryEngine);
+		sibling.toggleDictate({ insert: () => {}, focus: () => {} });
+		assert.equal(voiceEngineRegistry.get(sharedKey), sibling);
+		sibling.cancelDictate();
+		unregB();
+
+		// Second retry while still mounted: replays ONLY [2, 3] -> inserts "Hai", "Ba" with zero double-insert of "Một"
+		retryEngine.retryDictate();
+		await new Promise((r) => setTimeout(r, 30));
+		assert.deepEqual(retryInserted, ["Một", "Hai", "Ba"]);
+		assert.equal(retryEngine.mode, "off");
+		assert.equal(retryEngine.phase, "off");
+		assert.equal(retryEngine.canRetryDictate, false);
+		unregA();
+
+		// Verify dismissRetry() clears preserved retry queue cleanly
+		failPhrase1 = true;
+		retryEngine.toggleDictate({ insert: () => {}, focus: () => {} });
+		feedQuiet(retryEngine, 5);
+		feedSpeech(retryEngine, 15);
+		feedQuiet(retryEngine, 66);
+		releaseFirstAttempt?.(new Response("gateway error", { status: 502 }));
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(retryEngine.canRetryDictate, true);
+		retryEngine.dismissRetry();
+		assert.equal(retryEngine.canRetryDictate, false);
+		assert.equal(retryEngine.phase, "off");
+		assert.equal(retryEngine.error, undefined);
+
+		// 6. Cancel + immediate restart: Session 1's async finally MUST NOT clobber Session 2
+		let releaseCancelled: ((res: Response) => void) | undefined;
+		let callN = 0;
+		const raceInserted: string[] = [];
+		const raceEngine = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs(),
+			() => makeStatus(true, false),
+			() => {},
+			{
+				now: () => t,
+				isCoarsePointer: () => false,
+				headersFn: () => ({}),
+				openCapture: () => {},
+				dictateSilenceMs: 1_250,
+				dictateIdleTimeoutMs: 60_000,
+				fetchFn: async () => {
+					callN += 1;
+					if (callN === 1) {
+						return new Promise<Response>((resolve) => {
+							releaseCancelled = resolve;
+						});
+					}
+					return new Response(JSON.stringify({ text: "Phiên hai" }), { status: 200 });
+				},
+			},
+		);
+		raceEngine.toggleDictate({ insert: (text) => raceInserted.push(text), focus: () => {} });
+		feedQuiet(raceEngine, 5);
+		feedSpeech(raceEngine, 15);
+		feedQuiet(raceEngine, 66); // Session 1 STT pending
+		raceEngine.cancelDictate();
+		raceEngine.toggleDictate({ insert: (text) => raceInserted.push(text), focus: () => {} }); // Session 2 starts immediately
+		releaseCancelled?.(new Response(JSON.stringify({ text: "Phiên một cũ" }), { status: 200 }));
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(raceEngine.mode, "dictate", "Session 1 settling must not stop Session 2");
+		feedQuiet(raceEngine, 5);
+		feedSpeech(raceEngine, 15);
+		feedQuiet(raceEngine, 66);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.deepEqual(raceInserted, ["Phiên hai"]);
+		raceEngine.stop();
+
+		// 7. Idle silence auto-off AND cough (<200ms) hot-mic leak guard
+		const idleEngine = new ComposerVoiceEngine(
+			() => undefined,
+			() => makePrefs(),
+			() => makeStatus(true, false),
+			() => {},
+			{
+				now: () => t,
+				isCoarsePointer: () => false,
+				headersFn: () => ({}),
+				openCapture: () => {},
+				dictateSilenceMs: 1_250,
+				dictateIdleTimeoutMs: 45,
+				fetchFn: async () => new Response(JSON.stringify({ text: "" }), { status: 200 }),
+			},
+		);
+		idleEngine.toggleDictate({ insert: () => {}, focus: () => {} });
+		feedQuiet(idleEngine, 5);
+		// Brief 120ms cough (<200ms minVoiced) opens speech_start then collapses back to quiet without speech_end
+		feedSpeech(idleEngine, 6);
+		assert.equal(idleEngine.phase, "hearing");
+		feedQuiet(idleEngine, 66);
+		assert.equal(idleEngine.mode, "dictate");
+		assert.equal(idleEngine.phase, "listening");
+		await new Promise((r) => setTimeout(r, 80));
+		assert.equal(idleEngine.mode, "off", "idle timer must re-arm after <200ms cough and auto-stop Dictate");
+
+		// 8. Web Speech fallback continuous Dictate: restarts after phrase, falls back to lastInterim on Safari manual stop, stops cleanly on no-speech
+		const globalObj = globalThis as unknown as { window?: Record<string, unknown> };
+		const prevWin = globalObj.window;
+		let wsStartCalls = 0;
+		let wsStopCalls = 0;
+		let wsAbortCalls = 0;
+		let activeWsRec:
+			| {
+					onresult: ((ev: { results: { length: number; 0: { isFinal: boolean; 0: { transcript: string } } } }) => void) | null;
+					onend: (() => void) | null;
+			  }
+			| undefined;
+		class DictateSpeechRec {
+			lang = "";
+			continuous = false;
+			interimResults = true;
+			onresult: ((ev: { results: { length: number; 0: { isFinal: boolean; 0: { transcript: string } } } }) => void) | null =
+				null;
+			onerror = null;
+			onend: (() => void) | null = null;
+			start() {
+				wsStartCalls += 1;
+				activeWsRec = this;
+			}
+			stop() {
+				wsStopCalls += 1;
+				this.onend?.();
+			}
+			abort() {
+				wsAbortCalls += 1;
+			}
+		}
+		globalObj.window = { SpeechRecognition: DictateSpeechRec };
+		try {
+			const wsDictate = new ComposerVoiceEngine(
+				() => undefined,
+				() => makePrefs(),
+				() => makeStatus(false, false),
+				() => {},
+				{ isCoarsePointer: () => false, headersFn: () => ({}), dictateIdleTimeoutMs: 60_000 },
+			);
+			const wsInserted: string[] = [];
+			wsDictate.toggleDictate({ insert: (text) => wsInserted.push(text), focus: () => {} });
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(wsStartCalls, 1);
+
+			// Phrase 1 finalizes naturally -> inserts AND restarts Web Speech for Phrase 2
+			activeWsRec?.onresult?.({
+				results: { length: 1, 0: { isFinal: true, 0: { transcript: "Xin chào câu một" } } },
+			});
+			activeWsRec?.onend?.();
+			await new Promise((r) => setTimeout(r, 15));
+			assert.deepEqual(wsInserted, ["Xin chào câu một"]);
+			assert.equal(wsDictate.mode, "dictate", "Web Speech Dictate must stay open after Phrase 1");
+			assert.equal(wsStartCalls, 2, "Web Speech Dictate must restart recognition for Phrase 2");
+
+			// Safari manual stop mid-phrase with BOTH final + trailing interim text:
+			// phase switches immediately to "transcribing" and flushes combined [final, interim] without dropping tail words
+			let deferStopOnEnd = true;
+			let pendingStopEnd: (() => void) | undefined;
+			const origStop = DictateSpeechRec.prototype.stop;
+			DictateSpeechRec.prototype.stop = function () {
+				wsStopCalls += 1;
+				if (deferStopOnEnd) {
+					pendingStopEnd = () => this.onend?.();
+				} else {
+					this.onend?.();
+				}
+			};
+			try {
+				activeWsRec?.onresult?.({
+					results: {
+						length: 2,
+						0: { isFinal: true, 0: { transcript: "Xin chào" } },
+						1: { isFinal: false, 0: { transcript: "tạm biệt" } },
+					} as unknown as { length: number; 0: { isFinal: boolean; 0: { transcript: string } } },
+				});
+				assert.equal(wsDictate.caption, "Xin chào tạm biệt");
+				assert.equal(wsDictate.phase, "hearing");
+				wsDictate.toggleDictate({ insert: (text) => wsInserted.push(text), focus: () => {} });
+				assert.equal(wsDictate.dictateDraining, true);
+				assert.equal(wsDictate.phase, "transcribing", "Web Speech Tap 2 must switch phase to transcribing immediately");
+				pendingStopEnd?.();
+				await new Promise((r) => setTimeout(r, 15));
+				assert.equal(wsStopCalls, 1);
+				assert.deepEqual(wsInserted, ["Xin chào câu một", "Xin chào tạm biệt"]);
+				assert.equal(wsDictate.mode, "off");
+				assert.equal(wsStartCalls, 2, "manual stop must not restart Web Speech");
+			} finally {
+				deferStopOnEnd = false;
+				DictateSpeechRec.prototype.stop = origStop;
+			}
+
+			// 9. In-flight getUserMedia (e.g. from syncMicDevice) settling AFTER Tap 2 drain MUST NOT reopen mic or fail drain
+			const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+			let resolveLateMic: ((stream: MediaStream) => void) | undefined;
+			let trackStopped = false;
+			let releaseDrainFetch: ((res: Response) => void) | undefined;
+			const fakeStream = {
+				getTracks: () => [{ stop: () => { trackStopped = true; } }],
+				getAudioTracks: () => [{ label: "Built-in Mic", applyConstraints: async () => {} }],
+			} as unknown as MediaStream;
+			Object.defineProperty(globalThis, "navigator", {
+				configurable: true,
+				value: {
+					mediaDevices: {
+						enumerateDevices: async () => [],
+						getUserMedia: () =>
+							new Promise<MediaStream>((resolve) => {
+								resolveLateMic = resolve;
+							}),
+					},
+				},
+			});
+			try {
+				const drainInserted: string[] = [];
+				const drainEngine = new ComposerVoiceEngine(
+					() => undefined,
+					() => makePrefs(),
+					() => makeStatus(true, false),
+					() => {},
+					{
+						now: () => t,
+						isCoarsePointer: () => false,
+						headersFn: () => ({}),
+						dictateSilenceMs: 1_250,
+						dictateIdleTimeoutMs: 60_000,
+						fetchFn: async () =>
+							new Promise<Response>((resolve) => {
+								releaseDrainFetch = resolve;
+							}),
+					},
+				);
+				drainEngine.toggleDictate({ insert: (text) => drainInserted.push(text), focus: () => {} });
+				await new Promise((r) => setTimeout(r, 10));
+				// Feed speech frames while getUserMedia is still pending (simulating syncMicDevice mid-dictation)
+				feedQuiet(drainEngine, 5);
+				feedSpeech(drainEngine, 12);
+				// Tap 2 enters drain and bumps #captureGen
+				drainEngine.toggleDictate({ insert: (text) => drainInserted.push(text), focus: () => {} });
+				assert.equal(drainEngine.dictateDraining, true);
+				assert.equal(drainEngine.phase, "transcribing");
+
+				// Late getUserMedia resolves during drain -> tracks MUST be stopped immediately, drain stays intact
+				resolveLateMic?.(fakeStream);
+				await new Promise((r) => setTimeout(r, 15));
+				assert.equal(trackStopped, true, "stale getUserMedia resolving during drain must immediately stop tracks");
+				assert.equal(drainEngine.dictateDraining, true);
+				assert.equal(drainEngine.phase, "transcribing");
+
+				releaseDrainFetch?.(new Response(JSON.stringify({ text: "Xong sạch sẽ" }), { status: 200 }));
+				await new Promise((r) => setTimeout(r, 15));
+				assert.deepEqual(drainInserted, ["Xong sạch sẽ"]);
+				assert.equal(drainEngine.mode, "off");
+			} finally {
+				if (prevNavDesc !== undefined) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+				else delete (globalThis as unknown as { navigator?: unknown }).navigator;
+			}
+
+			// Empty onend (browser no-speech silence cutoff) ends cleanly without restart loop
+			wsDictate.toggleDictate({ insert: (text) => wsInserted.push(text), focus: () => {} });
+			await new Promise((r) => setTimeout(r, 10));
+			activeWsRec?.onend?.();
+			await new Promise((r) => setTimeout(r, 10));
+			assert.equal(wsDictate.mode, "off");
+
+			// cancelDictate() aborts cleanly without inserting
+			wsDictate.toggleDictate({ insert: (text) => wsInserted.push(text), focus: () => {} });
+			await new Promise((r) => setTimeout(r, 10));
+			wsDictate.cancelDictate();
+			assert.equal(wsAbortCalls, 1);
+			assert.equal(wsDictate.mode, "off");
+		} finally {
+			if (prevWin === undefined) delete globalObj.window;
+			else globalObj.window = prevWin;
+		}
+
+		engine.stop();
+		slowEngine.stop();
+		retryEngine.stop();
+		idleEngine.stop();
 	});
 });

@@ -16,6 +16,7 @@ import {
 	bargeInRmsThreshold,
 	chunkSpeechText,
 	classifyToolActivity,
+	DICTATE_IDLE_TIMEOUT_MS,
 	ECHO_GUARD_MS,
 	ECHO_TAIL_MS,
 	echoCancellationFor,
@@ -24,8 +25,10 @@ import {
 	isConfirmedBargeInTranscript,
 	isEcho,
 	isStopVoiceCommand,
+	isUnfinishedUtterance,
 	isWhisperHallucination,
 	isWornHeadsetDevice,
+	MAX_DICTATE_SECONDS,
 	meaningfulTranscript,
 	MicEnvelopeAccumulator,
 	microphoneErrorMessage,
@@ -33,15 +36,22 @@ import {
 	type ToolActivityCategory,
 	type ToolActivitySummary,
 	toolProgressPhrase,
+	UNFINISHED_HOLD_MS,
 	VAD_DICTATE_SILENCE_MS,
 	VAD_MIN_VOICED_MS,
+	VAD_PIECE_MAX_MS,
+	VAD_PIECE_MIN_MS,
+	VAD_PIECE_PAUSE_MS,
+	VAD_PIECE_QUIET_SEARCH_MS,
 	VAD_SILENCE_MS,
 	type VoiceLang,
 } from "../../voice-helpers.ts";
 import { playVoiceEarcon, type VoiceEarconKind } from "../voice-earcons.ts";
 import { clampVolume, signedInHeaders, type VoicePreferences, type VoiceStatus } from "../voice-prefs.ts";
+import { KEPT_REPLAY_WINDOW_MS, type KeptRealtimeCursor, type KeptRealtimeVoice } from "./kept.ts";
 import { isAudioContextRunning, pickBrowserVoice, sharedPlayback, streamLocalTtsResponse } from "./playback.ts";
-import { FINAL_TIMEOUT_MS, requestFinalStt, requestPartialStt } from "./stt-client.ts";
+import { resampleToWav16k } from "./resampler.ts";
+import { FINAL_TIMEOUT_MS, requestFinalSttWav, requestPartialStt } from "./stt-client.ts";
 import { ScreenWakeLock } from "./wake-lock.ts";
 
 export type ComposerVoiceMode = "off" | "dictate" | "realtime";
@@ -84,6 +94,39 @@ export type ComposerVoiceEngineDeps = {
 	/** Optional overrides for tool progress narrator cadence in tests. */
 	readonly toolGraceMs?: number;
 	readonly toolCheckInMs?: number;
+	/** Optional overrides for continuous Dictate phrase silence and idle timeout in tests. */
+	readonly dictateSilenceMs?: number;
+	readonly dictateIdleTimeoutMs?: number;
+	/** Optional overrides for pause-aligned piece splitting and unfinished mid-thought hold in tests. */
+	readonly pieceMinMs?: number;
+	readonly pieceMaxMs?: number;
+	readonly piecePauseMs?: number;
+	readonly pieceQuietSearchMs?: number;
+	readonly unfinishedHoldMs?: number;
+	/** Called on explicit `stop()` (not on `suspendForUnmount()`), e.g. to clear tab-resume storage. */
+	readonly onExplicitStop?: () => void;
+};
+
+type DictateQueueItem = {
+	readonly wav: Uint8Array;
+	readonly lang: VoiceLang;
+	readonly sink: DictateSink;
+};
+
+type RealtimeSttJob = {
+	readonly kind: "piece" | "end";
+	readonly utteranceId: number;
+	readonly wav: Uint8Array;
+	readonly lang: VoiceLang;
+	readonly overlappedSpeakerTts: boolean;
+	readonly wasDucked: boolean;
+	readonly wasBargeIn: boolean;
+};
+
+type RealtimeUtteranceFlags = {
+	readonly wasDucked: boolean;
+	readonly wasBargeIn: boolean;
+	readonly overlappedSpeakerTts: boolean;
 };
 
 type SpeechRecognitionResultLike = {
@@ -113,7 +156,6 @@ type SpeechRecognitionLike = {
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
 
 const CAPTURE_BUFFER_SIZE = 1024;
-const MAX_RECORD_SECONDS = 60;
 const PARTIAL_INTERVAL_MS = 650;
 const PARTIAL_MIN_AUDIO_SEC = 0.4;
 const MAX_COALESCED_TTS_CHARS = 140;
@@ -124,6 +166,7 @@ const TOOL_FILLER_GRACE_MS = 1_600;
 const TOOL_FILLER_CHECKIN_MS = 12_500;
 const TOOL_FILLER_SPEECH_COOLDOWN_MS = 5_000;
 const MAX_TOOL_FILLERS_PER_RUN = 3;
+const MAX_HELD_UTTERANCE_CHARS = 1_200;
 
 function getSpeechRecognitionCtor(): SpeechRecognitionCtor | undefined {
 	if (typeof window === "undefined") return undefined;
@@ -169,12 +212,35 @@ export class ComposerVoiceEngine {
 	readonly #duckConfirmTimeoutMs: number;
 	readonly #toolGraceMs: number;
 	readonly #toolCheckInMs: number;
+	readonly #dictateSilenceMs: number;
+	readonly #dictateIdleTimeoutMs: number;
+	readonly #pieceMinMs: number;
+	readonly #pieceMaxMs: number;
+	readonly #piecePauseMs: number;
+	readonly #pieceQuietSearchMs: number;
+	readonly #unfinishedHoldMs: number;
+	readonly #onExplicitStop: (() => void) | undefined;
 	readonly #wakeLock = new ScreenWakeLock();
 
 	#sessionGen = 0;
 	#captureGen = 0;
+	#capturePending = false;
+	#captureOpened = false;
 	#captureKind: "none" | "local" | "webspeech" = "none";
 	#turnGen = 0;
+	#utteranceSeq = 0;
+	#activeUtteranceId = 0;
+	#activeJobUtteranceId = 0;
+	#activeCaptionPrefix = "";
+	#realtimeQueueGen = 0;
+	#realtimeQueue: RealtimeSttJob[] = [];
+	#realtimeQueueBusy = false;
+	readonly #utterancePieces = new Map<number, string[]>();
+	#heldTexts: string[] = [];
+	#heldTimer: ReturnType<typeof setTimeout> | undefined;
+	#heldExpiresAt = 0;
+	#webSpeechActiveInterim = false;
+	#deferredRebind = false;
 	#activeTools: readonly ActiveToolSlot[] = [];
 	#currentRunKey: string | undefined;
 	#currentRunFirst: number | undefined;
@@ -196,12 +262,15 @@ export class ComposerVoiceEngine {
 	#partialTimer: ReturnType<typeof setInterval> | undefined;
 	#partialAbort: AbortController | undefined;
 	#finalAbort: AbortController | undefined;
-	#maxRecordTimer: ReturnType<typeof setTimeout> | undefined;
+	#dictateIdleTimer: ReturnType<typeof setTimeout> | undefined;
 	#errorTimer: ReturnType<typeof setTimeout> | undefined;
 
 	#vad = new AdaptiveVad();
-	#dictateRawChunks: Float32Array[] = [];
 	#dictateSink: DictateSink | undefined;
+	#dictateQueue: DictateQueueItem[] = [];
+	#dictateQueueBusy = false;
+	#dictateStopAfterDrain = false;
+	#retryDictate: readonly DictateQueueItem[] | undefined;
 	#captureSampleRate = 16_000;
 	#micStream: MediaStream | undefined;
 	#micCtx: AudioContext | undefined;
@@ -269,18 +338,54 @@ export class ComposerVoiceEngine {
 		this.#duckConfirmTimeoutMs = deps?.duckConfirmTimeoutMs ?? BARGE_IN_DUCK_CONFIRM_TIMEOUT_MS;
 		this.#toolGraceMs = deps?.toolGraceMs ?? TOOL_FILLER_GRACE_MS;
 		this.#toolCheckInMs = deps?.toolCheckInMs ?? TOOL_FILLER_CHECKIN_MS;
+		this.#dictateSilenceMs = deps?.dictateSilenceMs ?? VAD_DICTATE_SILENCE_MS;
+		this.#dictateIdleTimeoutMs = deps?.dictateIdleTimeoutMs ?? DICTATE_IDLE_TIMEOUT_MS;
+		this.#pieceMinMs = deps?.pieceMinMs ?? VAD_PIECE_MIN_MS;
+		this.#pieceMaxMs = deps?.pieceMaxMs ?? VAD_PIECE_MAX_MS;
+		this.#piecePauseMs = deps?.piecePauseMs ?? VAD_PIECE_PAUSE_MS;
+		this.#pieceQuietSearchMs = deps?.pieceQuietSearchMs ?? VAD_PIECE_QUIET_SEARCH_MS;
+		this.#unfinishedHoldMs = deps?.unfinishedHoldMs ?? UNFINISHED_HOLD_MS;
+		this.#onExplicitStop = deps?.onExplicitStop;
 	}
 
 	get ducked(): boolean {
 		return this.#bargeIn === "ducked";
 	}
 
+	get holding(): boolean {
+		return this.mode === "realtime" && this.#heldTexts.length > 0;
+	}
+
 	get running(): boolean {
 		return this.mode === "realtime";
 	}
 
+	/** Captures the active Realtime Voice cursor for tab-reload / navigation auto-resume. */
+	snapshotKeptState(): KeptRealtimeCursor | undefined {
+		if (this.mode !== "realtime") return undefined;
+		return {
+			muted: this.muted,
+			lastCommittedId: this.#baselineInitialized ? this.#lastCommittedId : -1,
+			...(this.#spokenLiveKey === undefined ? {} : { spokenLiveKey: this.#spokenLiveKey }),
+			spokenLiveOffset: this.#spokenLiveOffset,
+		};
+	}
+
+	get #hasPendingRealtimeStt(): boolean {
+		return this.#transcribing || this.#realtimeQueueBusy || this.#realtimeQueue.length > 0;
+	}
+
 	get dictating(): boolean {
 		return this.mode === "dictate";
+	}
+
+	/** True after user taps Mic to stop Dictate while the final phrase finishes transcribing. */
+	get dictateDraining(): boolean {
+		return this.mode === "dictate" && this.#dictateStopAfterDrain;
+	}
+
+	get canRetryDictate(): boolean {
+		return this.mode === "off" && this.phase === "error" && this.#retryDictate !== undefined && this.#retryDictate.length > 0;
 	}
 
 	get reading(): boolean {
@@ -310,7 +415,7 @@ export class ComposerVoiceEngine {
 
 	/** Rebinds conversation view subscription when `AgentConversation` reference refreshes. */
 	rebind(): void {
-		if (this.mode !== "realtime") return;
+		if (this.mode !== "realtime" || this.#deferredRebind) return;
 		const chat = this.#getChat();
 		const nextView = chat?.view;
 		if (nextView === this.#viewRef) return;
@@ -339,16 +444,64 @@ export class ComposerVoiceEngine {
 		this.#recomputePhase();
 	}
 
-	/** Toggles one-shot Dictate-to-composer mode (never activates worker VOICE_PROMPT). */
+	/** Toggles continuous Google-style Dictate-to-composer mode (never activates worker VOICE_PROMPT). */
 	toggleDictate(sink: DictateSink): void {
 		if (this.mode === "dictate") {
-			void this.#finishDictate(true);
+			if (this.#dictateStopAfterDrain) {
+				this.stop();
+			} else {
+				this.#stopDictateGracefully();
+			}
 			return;
 		}
 		if (this.mode === "realtime") {
 			this.stop();
 		}
 		this.#startDictate(sink);
+	}
+
+	/** Cancels active Dictate recording or in-flight transcription without inserting text. */
+	cancelDictate(): void {
+		if (this.mode !== "dictate") return;
+		this.stop();
+	}
+
+	/** Retries preserved 16 kHz WAV dictation phrase(s) after a transient STT error or timeout. */
+	retryDictate(): void {
+		if (!this.canRetryDictate || this.#retryDictate === undefined || this.#retryDictate.length === 0) return;
+		const pending = [...this.#retryDictate];
+		const gen = ++this.#sessionGen;
+		this.#turnGen += 1;
+		this.#abortPartialStt();
+		this.#abortFinalStt();
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
+		this.mode = "dictate";
+		this.muted = false;
+		this.error = undefined;
+		this.caption = "";
+		this.audioBlocked = false;
+		this.#retryDictate = undefined;
+		this.#dictateSink = pending[0]!.sink;
+		this.#dictateQueue = pending;
+		this.#dictateQueueBusy = false;
+		this.#dictateStopAfterDrain = true;
+		this.#recomputePhase();
+		void this.#drainDictateQueue(gen);
+	}
+
+	/** Dismisses a preserved dictation retry buffer and clears the error notice. */
+	dismissRetry(): void {
+		this.#retryDictate = undefined;
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
+		this.error = undefined;
+		if (this.phase === "error") this.phase = "off";
+		this.#onChange();
 	}
 
 	/** Symmetric start/stop toggle for continuous Realtime Voice mode (with audioBlocked unblock guard). */
@@ -377,6 +530,9 @@ export class ComposerVoiceEngine {
 		this.muted = nextMuted;
 		if (nextMuted) {
 			this.#turnGen += 1;
+			this.#captureGen += 1;
+			this.#capturePending = false;
+			this.#captureOpened = false;
 			this.#captureKind = "none";
 			this.#headsetRefreshGen += 1;
 			this.#isWornHeadset = false;
@@ -386,12 +542,15 @@ export class ComposerVoiceEngine {
 			this.#overlappedSpeakerTts = false;
 			sharedPlayback.setDuck(this.#owner, 1, 0);
 			this.#abortPartialStt();
-			this.#abortFinalStt();
+			this.#clearRealtimeQueue();
+			this.#clearHeldUtterance();
 			this.#releaseMicHardware();
 			this.#stopWebSpeech();
 			this.#vad.flushUtterance();
 			this.caption = "";
 			this.level = 0;
+		} else if (this.audioBlocked) {
+			this.unblock();
 		} else {
 			this.error = undefined;
 			void this.#openCapture(this.#sessionGen);
@@ -408,10 +567,11 @@ export class ComposerVoiceEngine {
 		this.#clearBargeInDetector();
 		this.#bargeIn = "none";
 		this.#abortPartialStt();
-		if (!this.#transcribing) {
+		this.#abortActiveRealtimeUtterance();
+		this.#overlappedSpeakerTts = false;
+		if (!this.#transcribing && this.#realtimeQueue.length === 0) {
 			this.#turnGen += 1;
-			this.#overlappedSpeakerTts = false;
-			this.caption = "";
+			this.caption = this.#heldTexts.join(" ");
 		}
 		this.#stopSpeaking(true);
 		if (!wasFiller && this.#currentLiveKey !== undefined) {
@@ -424,29 +584,106 @@ export class ComposerVoiceEngine {
 	}
 
 	/** Resumes blocked playback & capture AudioContexts synchronously inside a user tap. */
-	unblock(): void {
+	unblock(opts?: { readonly passive?: boolean }): void {
 		if (this.mode !== "realtime") return;
 		this.#lastUnblockAt = this.#now();
 		sharedPlayback.unlockSync(this.#getPrefs().volume);
 		if (this.#micCtx !== undefined && !isAudioContextRunning(this.#micCtx)) {
 			void this.#micCtx.resume().catch(() => {});
 		}
-		void this.#checkContexts();
+		if (this.#deferredRebind && (sharedPlayback.context === undefined || isAudioContextRunning(sharedPlayback.context))) {
+			this.#deferredRebind = false;
+			this.rebind();
+		}
+		const attemptedCapture = !this.muted && !this.#captureOpened && !this.#capturePending;
+		if (attemptedCapture) {
+			void this.#openCapture(this.#sessionGen, opts?.passive === true);
+		}
+		// If capture failed synchronously into audioBlocked (e.g. Web Speech rec.start() without activation),
+		// preserve audioBlocked instead of letting #checkContexts() clear it on an already-running playback context.
+		if (attemptedCapture && !this.#captureOpened && !this.#capturePending && this.audioBlocked) {
+			return;
+		}
+		void this.#checkContexts({ skipOpenCapture: attemptedCapture });
+	}
+
+	/**
+	 * Resumes a previously active Realtime Voice call after page reload, plugin hot-reload, or
+	 * returning to the conversation in the same tab. Never calls `getUserMedia` when muted or
+	 * when playback is suspended without a user gesture (surfaces `audioBlocked` instead).
+	 */
+	resumeRealtime(saved: KeptRealtimeVoice): void {
+		if (this.mode !== "off") return;
+		const gen = this.#initRealtimeState(saved.muted);
+
+		const withinReplay = this.#now() - saved.savedAt <= KEPT_REPLAY_WINDOW_MS;
+		if (withinReplay && saved.lastCommittedId >= 0) {
+			this.#baselineInitialized = true;
+			this.#lastCommittedId = saved.lastCommittedId;
+			this.#currentLiveKey = saved.spokenLiveKey;
+			this.#spokenLiveKey = saved.spokenLiveKey;
+			this.#spokenLiveOffset = saved.spokenLiveOffset;
+		}
+
+		sharedPlayback.unlockSync(this.#getPrefs().volume);
+		this.#claimPlayback();
+		this.#attachGlobalListeners();
+		void this.#wakeLock.acquire();
+
+		const playbackSuspended =
+			sharedPlayback.context !== undefined &&
+			sharedPlayback.context.state !== "closed" &&
+			!isAudioContextRunning(sharedPlayback.context);
+		if (playbackSuspended) {
+			// Defer rebind() until playback unlocks so missed replies within 30s aren't drained into a blocked queue and dropped.
+			this.#deferredRebind = true;
+			this.#markAudioBlocked();
+			return;
+		}
+		this.rebind();
+		this.#recomputePhase();
+		if (!this.muted) {
+			void this.#openCapture(gen, true);
+		}
+	}
+
+	/**
+	 * Stops hardware/timers for component unmount or `pagehide` and returns the active Realtime
+	 * cursor (if any) so callers can preserve tab resume state without triggering explicit-stop clearing.
+	 */
+	suspendForUnmount(): KeptRealtimeCursor | undefined {
+		const snap = this.snapshotKeptState();
+		this.#stopInternal(false);
+		return snap;
 	}
 
 	/** Completely stops Dictate or Realtime mode and releases every hardware/network resource. */
 	stop(): void {
+		const wasRealtime = this.mode === "realtime";
+		this.#stopInternal(false);
+		if (wasRealtime) {
+			this.#onExplicitStop?.();
+		}
+	}
+
+	#stopInternal(preserveRetry: boolean): void {
 		this.#sessionGen += 1;
+		this.#captureGen += 1;
+		this.#capturePending = false;
+		this.#captureOpened = false;
 		this.#captureKind = "none";
 		this.#turnGen += 1;
 		this.#headsetRefreshGen += 1;
 		this.#isWornHeadset = false;
 		this.#clearToolFillerTimer();
+		this.#clearDictateIdleTimer();
 		this.#clearDuckTimer();
 		this.#clearBargeInDetector();
 		this.#bargeIn = "none";
 		this.#overlappedSpeakerTts = false;
 		this.#abortPartialStt();
+		this.#clearRealtimeQueue();
+		this.#clearHeldUtterance();
 		this.#abortFinalStt();
 		this.#stopSpeaking(false);
 		sharedPlayback.releaseOwner(this.#owner);
@@ -463,10 +700,18 @@ export class ComposerVoiceEngine {
 		}
 
 		this.#vad.resetAll();
-		this.#dictateRawChunks = [];
 		this.#dictateSink = undefined;
+		this.#dictateQueue = [];
+		this.#dictateQueueBusy = false;
+		this.#dictateStopAfterDrain = false;
+		if (!preserveRetry) {
+			this.#retryDictate = undefined;
+		}
 		this.#baselineInitialized = false;
+		this.#lastCommittedId = -1;
 		this.#baselineLiveKey = undefined;
+		this.#deferredRebind = false;
+		this.#webSpeechActiveInterim = false;
 		this.#currentLiveKey = undefined;
 		this.#spokenLiveKey = undefined;
 		this.#spokenLiveOffset = 0;
@@ -496,9 +741,13 @@ export class ComposerVoiceEngine {
 		this.#onChange();
 	}
 
-	/** Clears transient error notice without touching active mode. */
+	/** Clears transient error notice (and any preserved dictation retry buffer) without touching active mode. */
 	clearError(): void {
 		if (this.audioBlocked) return;
+		if (this.canRetryDictate) {
+			this.dismissRetry();
+			return;
+		}
 		if (this.#errorTimer !== undefined) {
 			clearTimeout(this.#errorTimer);
 			this.#errorTimer = undefined;
@@ -621,6 +870,8 @@ export class ComposerVoiceEngine {
 					this.#spokenLiveKey = snap.live.key;
 					this.#spokenLiveOffset = 0;
 					this.#skippedCommitKey = undefined;
+				} else if (snap.live.text.length < this.#spokenLiveOffset) {
+					this.#spokenLiveOffset = 0;
 				}
 				const { sentences, nextOffset } = extractReadySentences(
 					snap.live.text,
@@ -646,45 +897,93 @@ export class ComposerVoiceEngine {
 	 * Public so deterministic unit tests can verify echo filtering, whole-utterance stop commands,
 	 * and strict non-rearm without mocking Web Audio hardware.
 	 */
-	async handleFinalTranscript(rawText: string, expectedMode: ComposerVoiceMode, expectedGen: number): Promise<void> {
+	async handleFinalTranscript(
+		rawText: string,
+		expectedMode: ComposerVoiceMode,
+		expectedGen: number,
+		dictateSinkOverride?: DictateSink,
+	): Promise<void> {
 		if (this.#sessionGen !== expectedGen || this.mode !== expectedMode) return;
 		const spoken = rawText.trim();
-		const wasDucked = this.#bargeIn === "ducked";
-		const wasBargeIn = this.#bargeIn !== "none";
-		const strictSpeakerCheck = wasDucked || this.#overlappedSpeakerTts;
-		this.#overlappedSpeakerTts = false;
-		if (spoken.length === 0 || isWhisperHallucination(spoken)) {
-			this.caption = "";
-			if (expectedMode === "dictate") {
+
+		if (expectedMode === "dictate") {
+			if (spoken.length === 0 || isWhisperHallucination(spoken)) {
+				if (!this.#vad.speechActive) this.caption = "";
+				if (!this.#dictateQueueBusy && this.#dictateStopAfterDrain && this.#dictateQueue.length === 0) {
+					this.stop();
+				} else {
+					this.#recomputePhase();
+				}
+				return;
+			}
+			const sink = dictateSinkOverride ?? this.#dictateSink;
+			sink?.insert(spoken);
+			if (!this.#isCoarsePointer()) {
+				sink?.focus();
+			}
+			if (!this.#vad.speechActive) this.caption = "";
+			if (!this.#dictateQueueBusy && this.#dictateStopAfterDrain && this.#dictateQueue.length === 0) {
 				this.stop();
-			} else if (wasDucked && this.#speaking) {
+			} else {
+				this.#recomputePhase();
+			}
+			return;
+		}
+
+		const flags: RealtimeUtteranceFlags = {
+			wasDucked: this.#bargeIn === "ducked",
+			wasBargeIn: this.#bargeIn !== "none",
+			overlappedSpeakerTts: this.#overlappedSpeakerTts,
+		};
+		this.#overlappedSpeakerTts = false;
+		await this.#handleRealtimeUtterance(spoken, flags, expectedGen);
+	}
+
+	async #handleRealtimeUtterance(
+		rawText: string,
+		flags: RealtimeUtteranceFlags,
+		expectedGen: number,
+	): Promise<void> {
+		if (this.#sessionGen !== expectedGen || this.mode !== "realtime") return;
+		const spoken = rawText.trim();
+		const { wasDucked, wasBargeIn, overlappedSpeakerTts } = flags;
+		const strictSpeakerCheck = wasDucked || overlappedSpeakerTts;
+
+		const keepHeldCaption = (): void => {
+			this.caption = this.#heldTexts.join(" ");
+		};
+		const isIdle = (): boolean => !this.#vad.speechActive && this.#realtimeQueue.length === 0;
+		const clearIdleBargeIn = (): void => {
+			if (isIdle()) {
+				this.#bargeIn = "none";
+				this.#overlappedSpeakerTts = false;
+			}
+		};
+
+		if (spoken.length === 0 || isWhisperHallucination(spoken)) {
+			// Coughs / silence hallucinations never cancel or reset a held unfinished thought.
+			if (wasDucked && this.#speaking && isIdle()) {
+				keepHeldCaption();
 				this.#restoreFromDuck();
 			} else {
-				this.#bargeIn = "none";
+				if (isIdle()) keepHeldCaption();
+				clearIdleBargeIn();
 				this.#syncToolNarrator();
 				this.#recomputePhase();
 			}
 			return;
 		}
 
-		if (expectedMode === "dictate") {
-			const sink = this.#dictateSink;
-			sink?.insert(spoken);
-			if (!this.#isCoarsePointer()) {
-				sink?.focus();
-			}
-			this.stop();
-			return;
-		}
-
-		// Realtime mode: validate transcript against fillers and echo rules (stricter when utterance overlapped speaker TTS).
+		// Realtime mode: validate full joined utterance against fillers & echo rules.
 		const wornHeadset = this.#effectiveWornHeadset();
 		if (strictSpeakerCheck) {
 			if (!isConfirmedBargeInTranscript(spoken, this.#recentSpokenTexts(), wornHeadset)) {
-				this.caption = "";
-				if (wasDucked && this.#speaking) this.#restoreFromDuck();
-				else {
-					this.#bargeIn = "none";
+				if (wasDucked && this.#speaking && isIdle()) {
+					keepHeldCaption();
+					this.#restoreFromDuck();
+				} else {
+					if (isIdle()) keepHeldCaption();
+					clearIdleBargeIn();
 					this.#syncToolNarrator();
 					this.#recomputePhase();
 				}
@@ -692,23 +991,25 @@ export class ComposerVoiceEngine {
 			}
 		} else {
 			if (!meaningfulTranscript(spoken)) {
-				this.caption = "";
-				this.#bargeIn = "none";
+				if (isIdle()) keepHeldCaption();
+				clearIdleBargeIn();
 				this.#syncToolNarrator();
 				this.#recomputePhase();
 				return;
 			}
 			if (!wornHeadset && this.#isWithinEchoTail() && isEcho(spoken, this.#recentSpokenTexts())) {
-				this.caption = "";
-				this.#bargeIn = "none";
+				if (isIdle()) keepHeldCaption();
+				clearIdleBargeIn();
 				this.#syncToolNarrator();
 				this.#recomputePhase();
 				return;
 			}
 		}
 
-		// Whole-utterance stop command stops TTS + aborts running agent without sending a chat message.
+		// Check whole-utterance stop command on the NEW segment BEFORE joining held text so
+		// saying "Dừng lại" after a broken-off fragment discards the fragment instead of sending it.
 		if (isStopVoiceCommand(spoken)) {
+			this.#clearHeldUtterance();
 			this.caption = "";
 			const wasFiller = this.#speakingFiller;
 			this.#clearDuckTimer();
@@ -716,6 +1017,7 @@ export class ComposerVoiceEngine {
 			this.#clearToolFillerTimer();
 			this.#fillerCountOnRun = MAX_TOOL_FILLERS_PER_RUN;
 			this.#bargeIn = "none";
+			this.#overlappedSpeakerTts = false;
 			const wasSpeaking = this.#speaking;
 			this.#stopSpeaking(wasSpeaking);
 			if (!wasFiller && this.#currentLiveKey !== undefined) {
@@ -734,25 +1036,52 @@ export class ComposerVoiceEngine {
 
 		const chat = this.#getChat();
 		if (chat === undefined) {
-			this.caption = "";
-			if (wasDucked && this.#speaking) {
+			if (wasDucked && this.#speaking && isIdle()) {
+				keepHeldCaption();
 				this.#restoreFromDuck();
 			} else {
-				this.#bargeIn = "none";
+				if (isIdle()) keepHeldCaption();
+				clearIdleBargeIn();
 				this.#recomputePhase();
 			}
 			return;
 		}
 
-		this.caption = "";
 		const wasSpeaking = this.#speaking;
 		if (wasBargeIn || wasSpeaking) {
 			this.#cutTtsForBargeIn();
-			if (wasSpeaking && !wornHeadset) {
+			if (wasSpeaking && !wornHeadset && !this.#vad.speechActive) {
 				this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
 			}
 		}
-		this.#bargeIn = "none";
+		clearIdleBargeIn();
+
+		const combined = this.#heldTexts.length > 0 ? [...this.#heldTexts, spoken].join(" ") : spoken;
+		const userStillSpeaking = this.#vad.speechActive || this.#realtimeQueue.length > 0;
+		const shouldHold =
+			combined.length < MAX_HELD_UTTERANCE_CHARS &&
+			(userStillSpeaking || isUnfinishedUtterance(combined));
+
+		if (shouldHold) {
+			this.#heldTexts = [combined];
+			this.caption = combined;
+			this.#armHeldTimer(expectedGen);
+			this.#recomputePhase();
+			return;
+		}
+
+		this.#clearHeldUtterance();
+		this.caption = "";
+		await this.#sendRealtimeText(combined, expectedGen);
+	}
+
+	async #sendRealtimeText(text: string, expectedGen: number): Promise<void> {
+		if (this.#sessionGen !== expectedGen || this.mode !== "realtime") return;
+		const chat = this.#getChat();
+		if (chat === undefined) {
+			this.#recomputePhase();
+			return;
+		}
 		this.#botBusy = true;
 		// Fresh budget & cooldown for the user's new/steered turn (steered runs keep pi.live.run.first constant).
 		this.#runEpoch += 1;
@@ -762,7 +1091,7 @@ export class ComposerVoiceEngine {
 		this.#recomputePhase();
 
 		try {
-			await chat.send(spoken, uuidv7());
+			await chat.send(text, uuidv7());
 		} catch (err) {
 			if (this.#sessionGen === expectedGen && this.mode === "realtime") {
 				this.#botBusy = false;
@@ -771,9 +1100,138 @@ export class ComposerVoiceEngine {
 		}
 	}
 
+	#clearHeldUtterance(): void {
+		if (this.#heldTimer !== undefined) {
+			clearTimeout(this.#heldTimer);
+			this.#heldTimer = undefined;
+		}
+		this.#heldTexts = [];
+		this.#heldExpiresAt = 0;
+	}
+
+	#armHeldTimer(gen: number): void {
+		if (this.#heldTimer !== undefined) {
+			clearTimeout(this.#heldTimer);
+			this.#heldTimer = undefined;
+		}
+		this.#heldExpiresAt = this.#now() + this.#unfinishedHoldMs;
+		const timer = setTimeout(() => {
+			if (this.#heldTimer === timer) {
+				this.#heldTimer = undefined;
+			}
+			if (this.#sessionGen !== gen || this.mode !== "realtime" || this.#heldTexts.length === 0) return;
+			// Do not flush while user is actively speaking or another STT job is queued/in-flight;
+			// if active speech collapses as a <200ms cough, the `quiet` handler flushes immediately.
+			if (this.#vad.speechActive || this.#webSpeechActiveInterim || this.#hasPendingRealtimeStt) return;
+			void this.#flushHeldUtterance(gen);
+		}, this.#unfinishedHoldMs);
+		(timer as { readonly unref?: () => void }).unref?.();
+		this.#heldTimer = timer;
+	}
+
+	async #flushHeldUtterance(gen: number): Promise<void> {
+		if (this.#sessionGen !== gen || this.mode !== "realtime" || this.#heldTexts.length === 0) return;
+		const text = this.#heldTexts.join(" ").trim();
+		this.#clearHeldUtterance();
+		this.caption = "";
+		if (text.length === 0) {
+			this.#recomputePhase();
+			return;
+		}
+		await this.#sendRealtimeText(text, gen);
+	}
+
+	#clearRealtimeQueue(): void {
+		this.#realtimeQueueGen += 1;
+		this.#utteranceSeq += 1;
+		this.#activeUtteranceId = 0;
+		this.#activeJobUtteranceId = 0;
+		this.#activeCaptionPrefix = "";
+		this.#realtimeQueue = [];
+		this.#utterancePieces.clear();
+		this.#realtimeQueueBusy = false;
+		this.#abortFinalStt();
+	}
+
+	/**
+	 * Aborts only the in-progress open utterance (`#activeUtteranceId`) whose VAD capture was
+	 * flushed by TTS gating, leaving any already-ended (`kind: "end"`) utterances in `#realtimeQueue` intact.
+	 */
+	#abortActiveRealtimeUtterance(): void {
+		const uid = this.#activeUtteranceId;
+		if (uid === 0) return;
+		this.#activeUtteranceId = 0;
+		this.#activeCaptionPrefix = "";
+		this.#utterancePieces.delete(uid);
+		this.#realtimeQueue = this.#realtimeQueue.filter((job) => job.utteranceId !== uid);
+		if (this.#activeJobUtteranceId === uid) {
+			this.#activeJobUtteranceId = 0;
+			this.#abortFinalStt();
+		}
+	}
+
+	#enqueueRealtimePiece(chunks: readonly Float32Array[], sampleRate: number): void {
+		const uid = this.#activeUtteranceId || (this.#activeUtteranceId = ++this.#utteranceSeq);
+		this.#turnGen += 1;
+		this.#abortPartialStt();
+		const wav = resampleToWav16k(chunks, sampleRate);
+		if (wav.byteLength > 44) {
+			this.#realtimeQueue.push({
+				kind: "piece",
+				utteranceId: uid,
+				wav,
+				lang: this.#getPrefs().lang,
+				overlappedSpeakerTts: this.#overlappedSpeakerTts,
+				wasDucked: this.#bargeIn === "ducked",
+				wasBargeIn: this.#bargeIn !== "none",
+			});
+			void this.#drainRealtimeQueue(this.#sessionGen);
+		}
+		this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+		this.#recomputePhase();
+	}
+
+	#enqueueRealtimeSpeechEnd(chunks: readonly Float32Array[], sampleRate: number): void {
+		const uid = this.#activeUtteranceId || ++this.#utteranceSeq;
+		this.#activeUtteranceId = 0;
+		this.#turnGen += 1;
+		this.#abortPartialStt();
+		const wav = resampleToWav16k(chunks, sampleRate);
+		const hasPriorPieces =
+			this.#utterancePieces.has(uid) ||
+			this.#activeJobUtteranceId === uid ||
+			this.#realtimeQueue.some((job) => job.utteranceId === uid);
+		const overlappedSpeakerTts = this.#overlappedSpeakerTts;
+		const wasDucked = this.#bargeIn === "ducked";
+		const wasBargeIn = this.#bargeIn !== "none";
+		this.#overlappedSpeakerTts = false;
+
+		if (wav.byteLength > 44 || hasPriorPieces) {
+			this.#realtimeQueue.push({
+				kind: "end",
+				utteranceId: uid,
+				wav,
+				lang: this.#getPrefs().lang,
+				overlappedSpeakerTts,
+				wasDucked,
+				wasBargeIn,
+			});
+			void this.#drainRealtimeQueue(this.#sessionGen);
+		} else if (wasDucked && this.#speaking) {
+			this.#restoreFromDuck();
+		} else {
+			this.#bargeIn = "none";
+		}
+		this.#recomputePhase();
+	}
+
 	/** Feeds a single PCM capture frame through the active VAD, barge-in detector, and partial scheduler. */
 	processCaptureFrame(frame: Float32Array, sampleRate: number): void {
-		if (this.mode === "off" || this.muted || this.#transcribing) {
+		if (
+			this.mode === "off" ||
+			this.muted ||
+			(this.mode === "dictate" && this.#dictateStopAfterDrain)
+		) {
 			if (!this.#speaking) this.level = 0;
 			return;
 		}
@@ -785,52 +1243,115 @@ export class ComposerVoiceEngine {
 			return;
 		}
 
-		if (this.mode === "dictate") {
-			this.#dictateRawChunks.push(frame);
-		}
-
-		const obs = this.#vad.observe(frame, sampleRate, this.#now());
+		const obs = this.#vad.observe(frame, sampleRate, this.#now(), {
+			allowPieceSplit: this.#bargeIn !== "pending",
+		});
 		this.level = obs.level;
 
 		if (obs.kind === "speech_start") {
+			if (this.mode === "dictate") {
+				this.#clearDictateIdleTimer();
+			} else if (this.mode === "realtime") {
+				this.#activeUtteranceId = ++this.#utteranceSeq;
+				this.#activeCaptionPrefix = "";
+			}
 			this.#turnGen += 1;
 			this.#partialSeq = 0;
-			this.caption = "";
+			this.caption = this.mode === "realtime" ? this.#heldTexts.join(" ") : "";
 			this.#startPartialLoop(PARTIAL_INTERVAL_MS);
 			this.#recomputePhase();
 			return;
 		}
 
-		if (obs.kind === "speech_end") {
-			const captured = obs.chunks;
+		if (obs.kind === "speech_piece") {
 			if (this.mode === "dictate") {
-				void this.#finishDictate(false, captured);
+				this.#turnGen += 1;
+				this.#abortPartialStt();
+				const wav = resampleToWav16k(obs.chunks, sampleRate);
+				if (wav.byteLength > 44 && this.#dictateSink !== undefined) {
+					this.#dictateQueue.push({ wav, lang: this.#getPrefs().lang, sink: this.#dictateSink });
+					void this.#drainDictateQueue(this.#sessionGen);
+				}
+				this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+				this.#recomputePhase();
 			} else if (this.mode === "realtime") {
-				void this.#finalizeLocalUtterance(captured, sampleRate, "realtime");
+				this.#enqueueRealtimePiece(obs.chunks, sampleRate);
 			}
 			return;
 		}
 
-		if (
-			this.mode === "realtime" &&
-			obs.kind === "quiet" &&
-			!this.#vad.speechActive &&
-			(this.#bargeIn !== "none" || this.#partialTimer !== undefined || this.phase === "hearing")
-		) {
-			this.#turnGen += 1;
-			this.#bargeIn = "none";
-			this.#overlappedSpeakerTts = false;
-			this.#abortPartialStt();
-			this.caption = "";
-			this.#recomputePhase();
+		if (obs.kind === "speech_end") {
+			if (this.mode === "dictate") {
+				this.#turnGen += 1;
+				this.#abortPartialStt();
+				const wav = resampleToWav16k(obs.chunks, sampleRate);
+				if (wav.byteLength > 44 && this.#dictateSink !== undefined) {
+					this.#dictateQueue.push({ wav, lang: this.#getPrefs().lang, sink: this.#dictateSink });
+					void this.#drainDictateQueue(this.#sessionGen);
+				} else if (!this.#dictateQueueBusy) {
+					this.caption = "";
+					this.#armDictateIdleTimer(this.#sessionGen);
+				}
+				this.#recomputePhase();
+			} else if (this.mode === "realtime") {
+				this.#enqueueRealtimeSpeechEnd(obs.chunks, sampleRate);
+			}
 			return;
 		}
 
-		if (this.mode === "dictate" && this.#partialTimer === undefined) {
-			// Ensure dictate still polls partials if user speaks very softly below VAD open threshold.
-			const totalSamples = this.#dictateRawChunks.reduce((acc, c) => acc + c.length, 0);
-			if (totalSamples >= sampleRate * PARTIAL_MIN_AUDIO_SEC) {
-				this.#startPartialLoop(PARTIAL_INTERVAL_MS);
+		if (obs.kind === "quiet" && !this.#vad.speechActive) {
+			if (this.mode === "realtime") {
+				if (
+					this.#activeUtteranceId !== 0 &&
+					this.#activeJobUtteranceId !== this.#activeUtteranceId &&
+					!this.#utterancePieces.has(this.#activeUtteranceId) &&
+					!this.#realtimeQueue.some((job) => job.utteranceId === this.#activeUtteranceId)
+				) {
+					this.#activeUtteranceId = 0;
+					this.#activeCaptionPrefix = "";
+				}
+				let needsRecompute = false;
+				if (this.#partialTimer !== undefined || this.#partialInFlight || this.phase === "hearing") {
+					this.#turnGen += 1;
+					this.#abortPartialStt();
+					if (!this.#hasPendingRealtimeStt) {
+						this.#bargeIn = "none";
+						this.#overlappedSpeakerTts = false;
+						this.caption = this.#heldTexts.join(" ");
+					}
+					needsRecompute = true;
+				} else if (this.#bargeIn !== "none" && !this.#hasPendingRealtimeStt) {
+					this.#turnGen += 1;
+					this.#bargeIn = "none";
+					this.#overlappedSpeakerTts = false;
+					this.caption = this.#heldTexts.join(" ");
+					needsRecompute = true;
+				}
+				if (
+					this.#heldTexts.length > 0 &&
+					this.#heldExpiresAt > 0 &&
+					this.#now() >= this.#heldExpiresAt &&
+					!this.#hasPendingRealtimeStt
+				) {
+					void this.#flushHeldUtterance(this.#sessionGen);
+					return;
+				}
+				if (needsRecompute) {
+					this.#recomputePhase();
+					return;
+				}
+			}
+			if (this.mode === "dictate") {
+				if (this.#partialTimer !== undefined || this.#partialInFlight || this.phase === "hearing") {
+					this.#turnGen += 1;
+					this.#abortPartialStt();
+					if (!this.#dictateQueueBusy) this.caption = "";
+					this.#recomputePhase();
+				}
+				// Re-arm idle timer after a brief <200ms cough collapsed back to quiet without emitting speech_end.
+				if (!this.#dictateQueueBusy && this.#dictateIdleTimer === undefined) {
+					this.#armDictateIdleTimer(this.#sessionGen);
+				}
 			}
 		}
 	}
@@ -861,7 +1382,8 @@ export class ComposerVoiceEngine {
 				this.#sessionGen === duckGen &&
 				this.#turnGen === duckTurnGen &&
 				this.#bargeIn === "ducked" &&
-				!this.#transcribing
+				!this.#transcribing &&
+				!this.#realtimeQueueBusy
 			) {
 				this.#restoreFromDuck();
 			}
@@ -906,7 +1428,8 @@ export class ComposerVoiceEngine {
 				this.reading ||
 				this.#vad.speechActive ||
 				(this.#recognition !== undefined && this.caption.length > 0) ||
-				this.#transcribing ||
+				this.#hasPendingRealtimeStt ||
+				this.#heldTexts.length > 0 ||
 				this.#bargeIn !== "none" ||
 				this.audioBlocked
 			) {
@@ -969,19 +1492,25 @@ export class ComposerVoiceEngine {
 		this.#overlappedSpeakerTts = false;
 		this.#abortPartialStt();
 		this.#vad.flushUtterance();
-		this.caption = "";
+		this.caption = this.#heldTexts.join(" ");
 		sharedPlayback.setDuck(this.#owner, 1, 120);
 		this.#recomputePhase();
 	}
 
 	#processSpeakingFrame(frame: Float32Array, sampleRate: number): void {
-		// Already ducked & capturing candidate utterance: flow straight through AdaptiveVad.
+		// Already ducked & capturing candidate utterance: flow straight through AdaptiveVad
+		// with piece splitting suppressed until barge-in is confirmed.
 		if (this.#bargeIn === "ducked") {
-			const obs = this.#vad.observe(frame, sampleRate, this.#now());
+			// Hold the duck while the ended barge-in utterance's final STT is still in flight.
+			if (!this.#vad.speechActive && this.#hasPendingRealtimeStt) {
+				this.level = 0;
+				return;
+			}
+			const obs = this.#vad.observe(frame, sampleRate, this.#now(), { allowPieceSplit: false });
 			this.level = obs.level;
 			if (obs.kind === "speech_end") {
 				this.#clearDuckTimer();
-				void this.#finalizeLocalUtterance(obs.chunks, sampleRate, "realtime");
+				this.#enqueueRealtimeSpeechEnd(obs.chunks, sampleRate);
 			} else if (obs.kind === "quiet" && !this.#vad.speechActive) {
 				this.#restoreFromDuck();
 			}
@@ -1030,9 +1559,11 @@ export class ComposerVoiceEngine {
 		const seedChunks = [...this.#bargeInPreRoll];
 		const onsetMs = this.#bargeInOnsetMs;
 		this.#clearBargeInDetector();
+		this.#activeUtteranceId = ++this.#utteranceSeq;
+		this.#activeCaptionPrefix = "";
 		this.#turnGen += 1;
 		this.#partialSeq = 0;
-		this.caption = "";
+		this.caption = this.#heldTexts.join(" ");
 
 		if (wornHeadset) {
 			// Once worn headset cuts TTS, treat onset as min-voiced so crisp short stop commands aren't dropped.
@@ -1055,26 +1586,86 @@ export class ComposerVoiceEngine {
 		this.#recomputePhase();
 	}
 
+	#clearDictateIdleTimer(): void {
+		if (this.#dictateIdleTimer !== undefined) {
+			clearTimeout(this.#dictateIdleTimer);
+			this.#dictateIdleTimer = undefined;
+		}
+	}
+
+	#armDictateIdleTimer(gen: number): void {
+		this.#clearDictateIdleTimer();
+		const timer = setTimeout(() => {
+			if (this.#dictateIdleTimer === timer) {
+				this.#dictateIdleTimer = undefined;
+			}
+			if (
+				this.#sessionGen === gen &&
+				this.mode === "dictate" &&
+				!this.#vad.speechActive &&
+				!this.#dictateQueueBusy &&
+				!this.#dictateStopAfterDrain
+			) {
+				this.stop();
+			}
+		}, this.#dictateIdleTimeoutMs);
+		(timer as { readonly unref?: () => void }).unref?.();
+		this.#dictateIdleTimer = timer;
+	}
+
+	#createRealtimeVad(): AdaptiveVad {
+		return new AdaptiveVad({
+			silenceMs: VAD_SILENCE_MS,
+			pieceMinMs: this.#pieceMinMs,
+			pieceMaxMs: this.#pieceMaxMs,
+			piecePauseMs: this.#piecePauseMs,
+			pieceQuietSearchMs: this.#pieceQuietSearchMs,
+		});
+	}
+
 	#startDictate(sink: DictateSink): void {
 		const gen = ++this.#sessionGen;
 		this.#turnGen += 1;
+		this.#retryDictate = undefined;
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
 		this.mode = "dictate";
 		this.muted = false;
 		this.error = undefined;
 		this.caption = "";
 		this.audioBlocked = false;
 		this.#dictateSink = sink;
-		this.#dictateRawChunks = [];
-		this.#vad = new AdaptiveVad({ silenceMs: VAD_DICTATE_SILENCE_MS });
+		this.#dictateQueue = [];
+		this.#dictateQueueBusy = false;
+		this.#dictateStopAfterDrain = false;
+		this.#vad = new AdaptiveVad({
+			silenceMs: this.#dictateSilenceMs,
+			maxUtteranceMs: MAX_DICTATE_SECONDS * 1000,
+			pieceMinMs: this.#pieceMinMs,
+			pieceMaxMs: this.#pieceMaxMs,
+			piecePauseMs: this.#piecePauseMs,
+			pieceQuietSearchMs: this.#pieceQuietSearchMs,
+		});
+		this.#clearDictateIdleTimer();
 		this.#recomputePhase();
 		void this.#openCapture(gen);
 	}
 
-	#startRealtime(): void {
+	#initRealtimeState(muted: boolean): number {
 		const gen = ++this.#sessionGen;
 		this.#turnGen += 1;
+		this.#retryDictate = undefined;
+		if (this.#errorTimer !== undefined) {
+			clearTimeout(this.#errorTimer);
+			this.#errorTimer = undefined;
+		}
+		this.#clearDictateIdleTimer();
+		this.#clearRealtimeQueue();
+		this.#clearHeldUtterance();
 		this.mode = "realtime";
-		this.muted = false;
+		this.muted = muted;
 		this.error = undefined;
 		this.caption = "";
 		this.spokenCaption = "";
@@ -1087,7 +1678,10 @@ export class ComposerVoiceEngine {
 		this.#fillerCountOnRun = 0;
 		this.#speakingFiller = false;
 		this.#baselineInitialized = false;
+		this.#lastCommittedId = -1;
 		this.#baselineLiveKey = undefined;
+		this.#deferredRebind = false;
+		this.#webSpeechActiveInterim = false;
 		this.#currentLiveKey = undefined;
 		this.#spokenLiveKey = undefined;
 		this.#spokenLiveOffset = 0;
@@ -1097,7 +1691,12 @@ export class ComposerVoiceEngine {
 		this.#bargeIn = "none";
 		this.#overlappedSpeakerTts = false;
 		this.#recentSpoken = [];
-		this.#vad = new AdaptiveVad({ silenceMs: VAD_SILENCE_MS });
+		this.#vad = this.#createRealtimeVad();
+		return gen;
+	}
+
+	#startRealtime(): void {
+		const gen = this.#initRealtimeState(false);
 
 		// CRITICAL (iOS Safari): unlock shared playback AudioContext synchronously BEFORE awaiting getUserMedia.
 		sharedPlayback.unlockSync(this.#getPrefs().volume);
@@ -1125,9 +1724,24 @@ export class ComposerVoiceEngine {
 				}
 			},
 			onStateRunning: () => {
-				if (this.mode === "realtime" && this.audioBlocked) {
+				if (this.mode !== "realtime") return;
+				if (this.#micCtx !== undefined && !isAudioContextRunning(this.#micCtx)) {
+					void this.#checkContexts();
+					return;
+				}
+				const wasBlocked = this.audioBlocked;
+				if (wasBlocked) {
 					this.audioBlocked = false;
 					this.error = undefined;
+				}
+				if (this.#deferredRebind) {
+					this.#deferredRebind = false;
+					this.rebind();
+				}
+				if (!this.muted && !this.#captureOpened && !this.#capturePending) {
+					void this.#openCapture(this.#sessionGen, true);
+				}
+				if (wasBlocked && !this.audioBlocked) {
 					this.#maybeRestartWebSpeech();
 					this.#recomputePhase();
 				}
@@ -1141,9 +1755,13 @@ export class ComposerVoiceEngine {
 		});
 	}
 
-	async #openCapture(gen: number): Promise<void> {
+	async #openCapture(gen: number, isAutoResume = false): Promise<void> {
 		if (this.#openCaptureOverride !== undefined) {
+			this.#captureOpened = true;
 			this.#openCaptureOverride();
+			if (this.#sessionGen === gen && this.mode === "dictate" && !this.#dictateStopAfterDrain) {
+				this.#armDictateIdleTimer(gen);
+			}
 			return;
 		}
 		const captureGen = ++this.#captureGen;
@@ -1152,23 +1770,49 @@ export class ComposerVoiceEngine {
 
 		if (status?.stt.available === true && hasMedia) {
 			this.#captureKind = "local";
+			this.#capturePending = true;
 			try {
 				const wanted = await this.#wantedEchoCancellation();
-				if (this.#sessionGen !== gen || this.#captureGen !== captureGen || this.#isOff() || this.muted) {
+				if (
+					this.#sessionGen !== gen ||
+					this.#captureGen !== captureGen ||
+					this.#isOff() ||
+					this.muted ||
+					this.#dictateStopAfterDrain
+				) {
 					return;
 				}
 				this.#echoCancellation = wanted;
 				const chosenMic = this.#getPrefs().micDeviceId.trim();
 				const stream = await this.#openMicStream(wanted, chosenMic);
-				if (this.#sessionGen !== gen || this.#captureGen !== captureGen || this.#isOff() || this.muted) {
+				if (
+					this.#sessionGen !== gen ||
+					this.#captureGen !== captureGen ||
+					this.#isOff() ||
+					this.muted ||
+					this.#dictateStopAfterDrain
+				) {
 					for (const track of stream.getTracks()) track.stop();
 					return;
 				}
 				this.#appliedMicDeviceId = chosenMic;
 				this.#attachMicStream(stream, gen);
 			} catch (err) {
-				if (this.#sessionGen !== gen || this.#captureGen !== captureGen) return;
+				if (this.#sessionGen !== gen || this.#captureGen !== captureGen || this.#dictateStopAfterDrain) return;
+				const errName =
+					err instanceof Error || (typeof DOMException !== "undefined" && err instanceof DOMException)
+						? err.name
+						: "";
+				if (isAutoResume && (errName === "NotAllowedError" || errName === "SecurityError")) {
+					// On iOS Safari reload without user activation, keep realtime paused for 1-tap unblock instead of wiping kept state.
+					this.#markAudioBlocked();
+					return;
+				}
 				this.#fail(microphoneErrorMessage(err));
+			} finally {
+				if (this.#captureGen === captureGen) {
+					this.#capturePending = false;
+				}
 			}
 			return;
 		}
@@ -1177,7 +1821,7 @@ export class ComposerVoiceEngine {
 		// Record captureKind before the speaking guard so unmuting mid-TTS still resumes Web Speech after TTS ends.
 		this.#captureKind = "webspeech";
 		if (this.mode === "realtime" && this.#speaking) return;
-		this.#startWebSpeech(gen);
+		this.#startWebSpeech(gen, isAutoResume);
 	}
 
 	async #wantedEchoCancellation(): Promise<boolean> {
@@ -1284,14 +1928,14 @@ export class ComposerVoiceEngine {
 		this.#micSource = source;
 		this.#micProcessor = processor;
 		this.#micSilentGain = silentGain;
+		this.#captureOpened = true;
 		void this.#refreshHeadsetStatus(stream, gen, this.#captureGen);
 
 		if (this.mode === "dictate") {
-			this.#maxRecordTimer = setTimeout(() => {
-				if (this.#sessionGen === gen && this.mode === "dictate") {
-					void this.#finishDictate(true);
-				}
-			}, MAX_RECORD_SECONDS * 1000);
+			this.#armDictateIdleTimer(gen);
+		} else if (!isAudioContextRunning(micCtx)) {
+			// AudioContext.onstatechange does not fire if micCtx stays suspended; probe immediately.
+			void this.#checkContexts();
 		}
 		this.#recomputePhase();
 	}
@@ -1346,7 +1990,27 @@ export class ComposerVoiceEngine {
 					this.#micStream = nextStream;
 					this.#echoCancellation = wanted;
 					this.#appliedMicDeviceId = chosenMic;
+					const hadActiveSpeech = this.#vad.speechActive;
+					this.#clearBargeInDetector();
+					this.#abortPartialStt();
+					this.#abortActiveRealtimeUtterance();
 					this.#vad.resetAll();
+					if (hadActiveSpeech) {
+						if (this.#bargeIn === "ducked") {
+							this.#restoreFromDuck();
+						} else {
+							this.#turnGen += 1;
+							this.#overlappedSpeakerTts = false;
+							if (!this.#transcribing && this.#realtimeQueue.length === 0) {
+								this.#bargeIn = "none";
+								this.caption = this.mode === "realtime" ? this.#heldTexts.join(" ") : "";
+							}
+							if (this.mode === "dictate" && !this.#dictateQueueBusy && !this.#dictateStopAfterDrain) {
+								this.#armDictateIdleTimer(gen);
+							}
+							this.#recomputePhase();
+						}
+					}
 					await this.#refreshHeadsetStatus(nextStream, gen, captureGen);
 				} catch {
 					for (const track of nextStream.getTracks()) track.stop();
@@ -1356,10 +2020,6 @@ export class ComposerVoiceEngine {
 	}
 
 	#releaseMicHardware(): void {
-		if (this.#maxRecordTimer !== undefined) {
-			clearTimeout(this.#maxRecordTimer);
-			this.#maxRecordTimer = undefined;
-		}
 		if (this.#micProcessor !== undefined) {
 			this.#micProcessor.onaudioprocess = null;
 			try {
@@ -1396,7 +2056,12 @@ export class ComposerVoiceEngine {
 		if (this.#partialTimer !== undefined) return;
 		const gen = this.#sessionGen;
 		this.#partialTimer = setInterval(() => {
-			if (this.#sessionGen !== gen || this.mode === "off" || this.muted || this.#transcribing) {
+			if (
+				this.#sessionGen !== gen ||
+				this.mode === "off" ||
+				this.muted ||
+				(this.mode === "dictate" && this.#dictateStopAfterDrain)
+			) {
 				this.#stopPartialLoop();
 				return;
 			}
@@ -1430,12 +2095,19 @@ export class ComposerVoiceEngine {
 
 	/** Fires one bounded single-flight rolling `?partial=1` STT request for live caption updates. */
 	async #firePartialStt(): Promise<void> {
-		if (this.#partialInFlight || this.#transcribing || this.mode === "off" || this.muted || this.audioBlocked) return;
-		const sourceChunks = this.#vad.speechActive
-			? this.#vad.activeChunks
-			: this.mode === "dictate"
-				? this.#dictateRawChunks
-				: [];
+		if (
+			this.#partialInFlight ||
+			this.#transcribing ||
+			this.#realtimeQueueBusy ||
+			this.#dictateQueueBusy ||
+			this.#dictateStopAfterDrain ||
+			this.mode === "off" ||
+			this.muted ||
+			this.audioBlocked
+		) {
+			return;
+		}
+		const sourceChunks = this.#vad.speechActive ? this.#vad.activeChunks : [];
 		if (sourceChunks.length === 0) return;
 		const sampleRate = this.#captureSampleRate;
 		const totalSamples = sourceChunks.reduce((acc, c) => acc + c.length, 0);
@@ -1471,12 +2143,17 @@ export class ComposerVoiceEngine {
 				if (this.#bargeIn === "ducked" || this.#bargeIn === "pending") {
 					if (isConfirmedBargeInTranscript(partial, this.#recentSpokenTexts(), this.#effectiveWornHeadset())) {
 						this.#cutTtsForBargeIn();
-						this.caption = partial;
+						const parts = [...this.#heldTexts, this.#activeCaptionPrefix, partial].filter((p) => p.length > 0);
+						this.caption = parts.join(" ");
 						this.#onChange();
 					}
 					return;
 				}
-				this.caption = partial;
+				const parts =
+					this.mode === "realtime"
+						? [...this.#heldTexts, this.#activeCaptionPrefix, partial].filter((p) => p.length > 0)
+						: [partial];
+				this.caption = parts.join(" ");
 				this.#onChange();
 			}
 		} finally {
@@ -1487,100 +2164,235 @@ export class ComposerVoiceEngine {
 		}
 	}
 
-	async #finishDictate(manualStop: boolean, vadChunks?: readonly Float32Array[]): Promise<void> {
-		if (this.mode !== "dictate") return;
+	#stopDictateGracefully(): void {
+		if (this.mode !== "dictate" || this.#dictateStopAfterDrain) return;
+		this.#clearDictateIdleTimer();
+		// Invalidate any in-flight #openCapture (e.g. from syncMicDevice) so it cannot reopen mic or fail drain.
+		this.#captureGen += 1;
 		if (this.#recognition !== undefined) {
-			if (manualStop) {
-				try {
-					this.#recognition.stop();
-				} catch {
-					this.stop();
-				}
+			this.#dictateStopAfterDrain = true;
+			this.#transcribing = true;
+			this.#recomputePhase();
+			try {
+				this.#recognition.stop();
+			} catch {
+				this.stop();
 			}
 			return;
 		}
-		const chunks = vadChunks && vadChunks.length > 0 ? vadChunks : this.#dictateRawChunks;
+
+		// Flush any active in-progress phrase without requiring voicedMs >= 200ms so crisp short words aren't lost.
+		const activeChunks = this.#vad.speechActive ? [...this.#vad.activeChunks] : [];
 		const sampleRate = this.#captureSampleRate;
+		const sink = this.#dictateSink;
 		this.#releaseMicHardware();
-		this.#dictateRawChunks = [];
-		if (chunks.length === 0) {
+		this.#vad.flushUtterance();
+		this.level = 0;
+		this.#turnGen += 1;
+		this.#abortPartialStt();
+
+		if (activeChunks.length > 0 && sink !== undefined) {
+			const wav = resampleToWav16k(activeChunks, sampleRate);
+			if (wav.byteLength > 44) {
+				this.#dictateQueue.push({ wav, lang: this.#getPrefs().lang, sink });
+			}
+		}
+
+		if (this.#dictateQueue.length === 0 && !this.#dictateQueueBusy) {
 			this.stop();
 			return;
 		}
-		await this.#finalizeLocalUtterance(chunks, sampleRate, "dictate");
+		this.#dictateStopAfterDrain = true;
+		this.#recomputePhase();
+		void this.#drainDictateQueue(this.#sessionGen);
 	}
 
-	async #finalizeLocalUtterance(
-		chunks: readonly Float32Array[],
-		sampleRate: number,
-		expectedMode: "dictate" | "realtime",
-	): Promise<void> {
-		const mySessionGen = this.#sessionGen;
-		// Advance turnGen and abort any in-flight partial so late partial responses can never overwrite state.
-		this.#turnGen += 1;
-		this.#abortPartialStt();
-		this.#abortFinalStt();
-
-		const controller = new AbortController();
-		this.#finalAbort = controller;
-		this.#transcribing = true;
+	async #drainDictateQueue(mySessionGen: number): Promise<void> {
+		if (this.#dictateQueueBusy) return;
+		this.#dictateQueueBusy = true;
 		this.#recomputePhase();
 
-		const reportFailure = (msg: string) => {
-			if (expectedMode === "dictate") this.#fail(msg);
-			else {
-				if (this.#bargeIn === "ducked" && this.#speaking) this.#restoreFromDuck();
-				else {
-					this.#bargeIn = "none";
-					this.#overlappedSpeakerTts = false;
-					this.caption = "";
-				}
-				this.#reportError(msg);
-			}
-		};
-
 		try {
-			const result = await requestFinalStt({
-				chunks,
-				sampleRate,
-				lang: this.#getPrefs().lang,
-				controller,
-				fetchFn: this.#fetchFn,
-				headers: this.#headersFn(),
-				timeoutMs: this.#finalTimeoutMs,
-			});
-			if (this.#sessionGen !== mySessionGen || this.mode !== expectedMode) return;
-			if (result.kind === "timeout") {
-				reportFailure("Local STT timed out.");
-				return;
+			while (this.#sessionGen === mySessionGen && this.mode === "dictate" && this.#dictateQueue.length > 0) {
+				const item = this.#dictateQueue[0]!;
+				const controller = new AbortController();
+				this.#finalAbort = controller;
+
+				const result = await requestFinalSttWav({
+					wav: item.wav,
+					lang: item.lang,
+					controller,
+					fetchFn: this.#fetchFn,
+					headers: this.#headersFn(),
+					timeoutMs: this.#finalTimeoutMs,
+				});
+				if (this.#finalAbort === controller) {
+					this.#finalAbort = undefined;
+				}
+				if (this.#sessionGen !== mySessionGen || this.mode !== "dictate") return;
+				if (result.kind === "aborted") return;
+				if (result.kind === "timeout" || result.kind === "error") {
+					const pending: DictateQueueItem[] = [...this.#dictateQueue];
+					if (!this.#dictateStopAfterDrain && this.#vad.speechActive && this.#vad.activeChunks.length > 0) {
+						const tailWav = resampleToWav16k(this.#vad.activeChunks, this.#captureSampleRate);
+						if (tailWav.byteLength > 44) {
+							pending.push({ wav: tailWav, lang: this.#getPrefs().lang, sink: item.sink });
+						}
+					}
+					this.#failDictateWithRetry(
+						result.kind === "timeout" ? "Local STT timed out." : result.message,
+						pending,
+					);
+					return;
+				}
+
+				this.#dictateQueue.shift();
+				await this.handleFinalTranscript(result.text, "dictate", mySessionGen, item.sink);
+				if (this.#sessionGen !== mySessionGen || this.mode !== "dictate") return;
 			}
-			if (result.kind === "aborted") return;
-			if (result.kind === "error") {
-				reportFailure(result.message);
-				return;
-			}
-			// Detach #finalAbort before chat.send so finally does not clobber the next turn's state.
-			if (this.#finalAbort === controller) {
-				this.#finalAbort = undefined;
-			}
-			this.#transcribing = false;
-			await this.handleFinalTranscript(result.text, expectedMode, mySessionGen);
 		} finally {
-			if (this.#finalAbort === controller) {
-				this.#finalAbort = undefined;
-				this.#transcribing = false;
-				if (this.#bargeIn === "ducked" && this.#speaking && this.mode === "realtime") {
-					this.#restoreFromDuck();
-				} else {
-					this.#bargeIn = "none";
-					this.#overlappedSpeakerTts = false;
-					if (this.mode !== "off") this.#recomputePhase();
+			// Guard against a cancelled session's finally clobbering a freshly started next Dictate session.
+			if (this.#sessionGen === mySessionGen) {
+				this.#dictateQueueBusy = false;
+				if (this.mode === "dictate") {
+					if (this.#dictateStopAfterDrain && this.#dictateQueue.length === 0) {
+						this.stop();
+					} else if (this.#vad.speechActive) {
+						this.#recomputePhase();
+						void this.#firePartialStt();
+					} else {
+						this.caption = "";
+						this.#armDictateIdleTimer(mySessionGen);
+						this.#recomputePhase();
+					}
 				}
 			}
 		}
 	}
 
-	#startWebSpeech(gen: number): void {
+	async #drainRealtimeQueue(mySessionGen: number): Promise<void> {
+		if (this.#realtimeQueueBusy) return;
+		const myQueueGen = this.#realtimeQueueGen;
+		const stillCurrent = (): boolean =>
+			this.#sessionGen === mySessionGen && this.#realtimeQueueGen === myQueueGen && this.mode === "realtime";
+
+		this.#realtimeQueueBusy = true;
+		this.#recomputePhase();
+
+		const reportFailure = (job: RealtimeSttJob, msg: string) => {
+			this.#utterancePieces.delete(job.utteranceId);
+			this.#realtimeQueue = this.#realtimeQueue.filter((queued) => queued.utteranceId !== job.utteranceId);
+			if (job.utteranceId === this.#activeUtteranceId) {
+				this.#activeCaptionPrefix = "";
+			}
+			const isIdle = !this.#vad.speechActive && this.#realtimeQueue.length === 0;
+			if (job.wasDucked && this.#speaking) {
+				if (isIdle) this.#restoreFromDuck();
+			} else if (isIdle) {
+				this.#bargeIn = "none";
+				this.#overlappedSpeakerTts = false;
+				this.caption = this.#heldTexts.join(" ");
+			}
+			this.#reportError(msg);
+		};
+
+		try {
+			while (stillCurrent() && this.#realtimeQueue.length > 0) {
+				const job = this.#realtimeQueue.shift()!;
+
+				if (job.wav.byteLength > 44) {
+					const controller = new AbortController();
+					this.#finalAbort = controller;
+					this.#activeJobUtteranceId = job.utteranceId;
+					this.#transcribing = true;
+					this.#recomputePhase();
+
+					const result = await requestFinalSttWav({
+						wav: job.wav,
+						lang: job.lang,
+						controller,
+						fetchFn: this.#fetchFn,
+						headers: this.#headersFn(),
+						timeoutMs: this.#finalTimeoutMs,
+					});
+					if (!stillCurrent()) return;
+					if (this.#finalAbort === controller) {
+						this.#finalAbort = undefined;
+					}
+					if (this.#activeJobUtteranceId === job.utteranceId) {
+						this.#activeJobUtteranceId = 0;
+					}
+					this.#transcribing = false;
+					if (result.kind === "aborted") {
+						// Selective abort of an active open utterance leaves completed utterances in the queue.
+						continue;
+					}
+					if (result.kind === "timeout") {
+						reportFailure(job, "Local STT timed out.");
+						continue;
+					}
+					if (result.kind === "error") {
+						reportFailure(job, result.message);
+						continue;
+					}
+
+					const pieceText = result.text.trim();
+					if (pieceText.length > 0 && !isWhisperHallucination(pieceText)) {
+						const list = this.#utterancePieces.get(job.utteranceId) ?? [];
+						list.push(pieceText);
+						this.#utterancePieces.set(job.utteranceId, list);
+						if (job.kind === "piece" && job.utteranceId === this.#activeUtteranceId) {
+							this.#activeCaptionPrefix = list.join(" ");
+							const parts = [...this.#heldTexts, this.#activeCaptionPrefix].filter((p) => p.length > 0);
+							this.caption = parts.join(" ");
+							this.#onChange();
+						}
+					}
+				}
+
+				if (job.kind === "end") {
+					const pieces = this.#utterancePieces.get(job.utteranceId) ?? [];
+					this.#utterancePieces.delete(job.utteranceId);
+					if (job.utteranceId === this.#activeUtteranceId) {
+						this.#activeCaptionPrefix = "";
+					}
+					const fullText = pieces.join(" ").trim();
+					await this.#handleRealtimeUtterance(
+						fullText,
+						{
+							wasDucked: job.wasDucked,
+							wasBargeIn: job.wasBargeIn,
+							overlappedSpeakerTts: job.overlappedSpeakerTts,
+						},
+						mySessionGen,
+					);
+					if (!stillCurrent()) return;
+				}
+			}
+		} finally {
+			if (this.#sessionGen === mySessionGen && this.#realtimeQueueGen === myQueueGen) {
+				this.#realtimeQueueBusy = false;
+				this.#activeJobUtteranceId = 0;
+				this.#transcribing = false;
+				if (this.mode === "realtime") {
+					if (
+						this.#heldTexts.length > 0 &&
+						this.#heldExpiresAt > 0 &&
+						this.#now() >= this.#heldExpiresAt &&
+						!this.#vad.speechActive &&
+						!this.#webSpeechActiveInterim &&
+						this.#realtimeQueue.length === 0
+					) {
+						void this.#flushHeldUtterance(mySessionGen);
+					} else {
+						this.#recomputePhase();
+					}
+				}
+			}
+		}
+	}
+
+	#startWebSpeech(gen: number, isAutoResume = false): void {
 		const SpeechCtor = getSpeechRecognitionCtor();
 		if (SpeechCtor === undefined) {
 			this.#fail("Browser dictation isn't available here (use Safari/Chrome over HTTPS or enable local STT).");
@@ -1599,6 +2411,7 @@ export class ComposerVoiceEngine {
 		rec.continuous = false;
 		rec.interimResults = true;
 		let finalCaptured = "";
+		let lastInterim = "";
 
 		rec.onresult = (event) => {
 			if (this.#sessionGen !== gen || this.#recognition !== rec) return;
@@ -1611,9 +2424,18 @@ export class ComposerVoiceEngine {
 				else interimText += piece;
 			}
 			finalCaptured = finalText.trim();
-			const visible = finalCaptured.length > 0 ? finalCaptured : interimText.trim();
+			lastInterim = interimText.trim();
+			const visible = [finalCaptured, lastInterim].filter(Boolean).join(" ");
 			if (visible.length > 0) {
-				this.caption = visible;
+				if (activeMode === "dictate" && !this.#dictateStopAfterDrain) {
+					this.#armDictateIdleTimer(gen);
+				}
+				if (activeMode === "realtime") {
+					this.#webSpeechActiveInterim = true;
+					this.caption = [...this.#heldTexts, visible].join(" ");
+				} else {
+					this.caption = visible;
+				}
 				this.#recomputePhase();
 			}
 		};
@@ -1624,7 +2446,13 @@ export class ComposerVoiceEngine {
 			// Let onend handle clean restart after no-speech or browser-initiated abort in realtime.
 			if (code === "no-speech" || code === "aborted") return;
 			this.#recognition = undefined;
+			this.#captureOpened = false;
+			this.#webSpeechActiveInterim = false;
 			if (code === "not-allowed" || code === "service-not-allowed") {
+				if (isAutoResume && activeMode === "realtime") {
+					this.#markAudioBlocked();
+					return;
+				}
 				this.#fail("Microphone access is blocked for browser dictation.");
 				return;
 			}
@@ -1637,19 +2465,60 @@ export class ComposerVoiceEngine {
 			this.#recognition = undefined;
 			// Strict guard: never process or re-arm if user stopped, muted, or switched modes.
 			if (this.#sessionGen !== gen || this.mode !== activeMode || this.muted) return;
+			if (activeMode === "dictate") {
+				this.#transcribing = false;
+				// Safari rec.stop() may leave trailing words in interimText alongside or without finalCaptured.
+				const spoken = this.#dictateStopAfterDrain
+					? [finalCaptured, lastInterim].filter(Boolean).join(" ").trim()
+					: finalCaptured.trim();
+				finalCaptured = "";
+				lastInterim = "";
+				if (spoken.length > 0) {
+					void this.handleFinalTranscript(spoken, "dictate", gen).then(() => {
+						if (this.#sessionGen !== gen || this.mode !== "dictate" || this.muted) return;
+						if (this.#dictateStopAfterDrain) {
+							this.stop();
+							return;
+						}
+						this.caption = "";
+						this.#startWebSpeech(gen);
+					});
+				} else {
+					// Browser's own silence cutoff (no-speech) or quiet manual stop: end cleanly without restart chimes.
+					this.stop();
+				}
+				return;
+			}
 			const spoken = finalCaptured.trim();
 			finalCaptured = "";
+			lastInterim = "";
+			this.#webSpeechActiveInterim = false;
 			if (spoken.length > 0) {
 				void this.handleFinalTranscript(spoken, activeMode, gen).then(() => {
-					if (this.#sessionGen === gen) {
-						this.#maybeRestartWebSpeech();
+					if (this.#sessionGen !== gen || this.mode !== "realtime") return;
+					if (
+						this.#heldTexts.length > 0 &&
+						this.#heldExpiresAt > 0 &&
+						this.#now() >= this.#heldExpiresAt &&
+						!this.#webSpeechActiveInterim &&
+						!this.#hasPendingRealtimeStt
+					) {
+						void this.#flushHeldUtterance(gen);
 					}
+					this.#maybeRestartWebSpeech();
 				});
-			} else if (activeMode === "dictate") {
-				this.stop();
 			} else if (this.#sessionGen === gen) {
-				this.caption = "";
-				this.#recomputePhase();
+				this.caption = this.#heldTexts.join(" ");
+				if (
+					this.#heldTexts.length > 0 &&
+					this.#heldExpiresAt > 0 &&
+					this.#now() >= this.#heldExpiresAt &&
+					!this.#hasPendingRealtimeStt
+				) {
+					void this.#flushHeldUtterance(gen);
+				} else {
+					this.#recomputePhase();
+				}
 				this.#maybeRestartWebSpeech();
 			}
 		};
@@ -1657,9 +2526,18 @@ export class ComposerVoiceEngine {
 		this.#recognition = rec;
 		try {
 			rec.start();
+			this.#captureOpened = true;
+			if (activeMode === "dictate") {
+				this.#armDictateIdleTimer(gen);
+			}
 			this.#recomputePhase();
 		} catch {
 			this.#recognition = undefined;
+			this.#captureOpened = false;
+			if (isAutoResume && activeMode === "realtime") {
+				this.#markAudioBlocked();
+				return;
+			}
 			this.#fail("Browser dictation could not start.");
 		}
 	}
@@ -1667,6 +2545,7 @@ export class ComposerVoiceEngine {
 	#stopWebSpeech(): void {
 		const rec = this.#recognition;
 		this.#recognition = undefined;
+		this.#webSpeechActiveInterim = false;
 		if (rec !== undefined) {
 			rec.onresult = null;
 			rec.onerror = null;
@@ -1707,7 +2586,7 @@ export class ComposerVoiceEngine {
 			if (this.#getStatus()?.tts.available === true) {
 				this.#bargeIn = "ducked";
 				sharedPlayback.setDuck(this.#owner, BARGE_IN_DUCK_FACTOR, 25);
-				if (this.#vad.speechActive && !this.#transcribing) {
+				if (this.#vad.speechActive && !this.#hasPendingRealtimeStt) {
 					this.#stopPartialLoop();
 					this.#startPartialLoop(BARGE_IN_DUCK_PARTIAL_MS);
 					this.#armDuckTimeout();
@@ -1715,10 +2594,10 @@ export class ComposerVoiceEngine {
 			} else {
 				this.#bargeIn = "none";
 				this.#abortPartialStt();
-				if (!this.#transcribing) {
+				if (!this.#hasPendingRealtimeStt) {
 					this.#overlappedSpeakerTts = false;
 					this.#turnGen += 1;
-					this.caption = "";
+					this.caption = this.#heldTexts.join(" ");
 				}
 				this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
 			}
@@ -1727,11 +2606,14 @@ export class ComposerVoiceEngine {
 				this.#vad.speechActive ||
 				this.#partialTimer !== undefined ||
 				this.#partialInFlight ||
-				this.caption.length > 0
+				this.#activeUtteranceId !== 0
 			) {
 				this.#turnGen += 1;
 				this.#abortPartialStt();
-				this.caption = "";
+				// Abort only the open in-progress utterance flushed by VAD gating; keep already-ended utterances queued.
+				this.#abortActiveRealtimeUtterance();
+				// Preserve any held mid-thought utterance so unrelated delayed TTS never drops user speech.
+				this.caption = this.#heldTexts.join(" ");
 			}
 			this.#vad.setGatedUntil(this.#now() + ECHO_GUARD_MS);
 		}
@@ -1785,6 +2667,7 @@ export class ComposerVoiceEngine {
 			this.mode === "realtime" &&
 			this.#captureKind === "webspeech" &&
 			!this.muted &&
+			!this.audioBlocked &&
 			!this.#speaking &&
 			this.#micStream === undefined &&
 			this.#recognition === undefined
@@ -1794,12 +2677,13 @@ export class ComposerVoiceEngine {
 	}
 
 	#demoteDuckToPending(): void {
-		const activeUtterance = this.#vad.speechActive || this.#transcribing;
+		const activeUtterance = this.#vad.speechActive || this.#hasPendingRealtimeStt;
 		this.#bargeIn = activeUtterance ? "pending" : "none";
-		this.#overlappedSpeakerTts = activeUtterance && !this.#effectiveWornHeadset();
+		// Already-queued end jobs snapshotted their own overlappedSpeakerTts; only flag an open capture in VAD.
+		this.#overlappedSpeakerTts = this.#vad.speechActive && !this.#effectiveWornHeadset();
 		if (this.#partialTimer !== undefined) {
 			this.#stopPartialLoop();
-			if (this.#bargeIn === "pending" && !this.#transcribing) {
+			if (this.#bargeIn === "pending" && !this.#hasPendingRealtimeStt) {
 				this.#startPartialLoop(PARTIAL_INTERVAL_MS);
 			}
 		}
@@ -1973,7 +2857,7 @@ export class ComposerVoiceEngine {
 		this.#recomputePhase();
 	}
 
-	async #checkContexts(): Promise<void> {
+	async #checkContexts(opts?: { readonly skipOpenCapture?: boolean }): Promise<void> {
 		if (this.mode !== "realtime") return;
 		const gen = this.#sessionGen;
 		const contexts = [sharedPlayback.context, this.#micCtx].filter((c): c is AudioContext => c !== undefined);
@@ -1995,9 +2879,19 @@ export class ComposerVoiceEngine {
 			}
 		}
 		if (this.#sessionGen !== gen || this.mode !== "realtime") return;
-		if (this.audioBlocked) {
+		const wasBlocked = this.audioBlocked;
+		if (wasBlocked) {
 			this.audioBlocked = false;
 			this.error = undefined;
+		}
+		if (this.#deferredRebind) {
+			this.#deferredRebind = false;
+			this.rebind();
+		}
+		if (!opts?.skipOpenCapture && !this.muted && !this.#captureOpened && !this.#capturePending) {
+			void this.#openCapture(this.#sessionGen, true);
+		}
+		if (wasBlocked && !this.audioBlocked) {
 			this.#maybeRestartWebSpeech();
 			this.#recomputePhase();
 		}
@@ -2023,6 +2917,15 @@ export class ComposerVoiceEngine {
 		if (typeof navigator !== "undefined" && typeof navigator.mediaDevices?.removeEventListener === "function") {
 			navigator.mediaDevices.removeEventListener("devicechange", this.#onDevices);
 		}
+	}
+
+	#failDictateWithRetry(message: string, retry: readonly DictateQueueItem[]): void {
+		this.#stopInternal(true);
+		this.#retryDictate = retry;
+		this.error = message;
+		this.phase = "error";
+		// Keep Retry banner visible until user taps Retry, Dismiss, or starts a new recording.
+		this.#onChange();
 	}
 
 	#fail(message: string): void {
@@ -2053,19 +2956,21 @@ export class ComposerVoiceEngine {
 		if (this.mode === "off") {
 			this.phase = this.error !== undefined ? "error" : "off";
 		} else if (this.mode === "dictate") {
-			this.phase = this.#transcribing
+			this.phase = this.#dictateStopAfterDrain
 				? "transcribing"
-				: this.#vad.speechActive || this.caption.length > 0
+				: this.#vad.speechActive || (this.#recognition !== undefined && this.caption.length > 0)
 					? "hearing"
-					: "listening";
-		} else if (this.#transcribing) {
-			this.phase = "transcribing";
+					: this.#dictateQueueBusy || this.#transcribing
+						? "transcribing"
+						: "listening";
 		} else if (this.#bargeIn === "ducked") {
 			this.phase = "hearing";
 		} else if (this.#speaking) {
 			this.phase = "speaking";
-		} else if (this.#vad.speechActive || (this.#recognition !== undefined && this.caption.length > 0)) {
+		} else if (this.#vad.speechActive || this.#webSpeechActiveInterim) {
 			this.phase = "hearing";
+		} else if (this.#transcribing || this.#realtimeQueue.length > 0) {
+			this.phase = "transcribing";
 		} else if (this.#botWorking) {
 			this.phase = "working";
 		} else if (this.#botBusy) {

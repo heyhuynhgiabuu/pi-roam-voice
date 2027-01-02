@@ -64,17 +64,16 @@ export async function requestPartialStt(opts: {
 	}
 }
 
-/** Encodes a full utterance with `Pcm16kResampler` and sends an authoritative final STT request. */
-export async function requestFinalStt(opts: {
-	readonly chunks: readonly Float32Array[];
-	readonly sampleRate: number;
+/** Sends a pre-encoded 16 kHz mono WAV buffer as an authoritative final STT request. */
+export async function requestFinalSttWav(opts: {
+	readonly wav: Uint8Array;
 	readonly lang: VoiceLang;
 	readonly controller: AbortController;
 	readonly fetchFn: typeof fetch;
 	readonly headers: Record<string, string>;
 	readonly timeoutMs?: number;
 }): Promise<FinalSttResult> {
-	const { chunks, sampleRate, lang, controller, fetchFn, headers, timeoutMs = FINAL_TIMEOUT_MS } = opts;
+	const { wav, lang, controller, fetchFn, headers, timeoutMs = FINAL_TIMEOUT_MS } = opts;
 	const langCode = resolveSttLang(lang);
 	let timedOut = false;
 	const timeout = setTimeout(() => {
@@ -83,7 +82,6 @@ export async function requestFinalStt(opts: {
 	}, timeoutMs);
 
 	try {
-		const wav = resampleToWav16k(chunks, sampleRate);
 		if (timedOut) return { kind: "timeout" };
 		if (controller.signal.aborted) return { kind: "aborted" };
 
@@ -110,4 +108,20 @@ export async function requestFinalStt(opts: {
 	} finally {
 		clearTimeout(timeout);
 	}
+}
+
+/** Encodes a full utterance with `Pcm16kResampler` and sends an authoritative final STT request. */
+export async function requestFinalStt(opts: {
+	readonly chunks: readonly Float32Array[];
+	readonly sampleRate: number;
+	readonly lang: VoiceLang;
+	readonly controller: AbortController;
+	readonly fetchFn: typeof fetch;
+	readonly headers: Record<string, string>;
+	readonly timeoutMs?: number;
+}): Promise<FinalSttResult> {
+	const { chunks, sampleRate, lang, controller, fetchFn, headers, timeoutMs = FINAL_TIMEOUT_MS } = opts;
+	if (controller.signal.aborted) return { kind: "aborted" };
+	const wav = resampleToWav16k(chunks, sampleRate);
+	return requestFinalSttWav({ wav, lang, controller, fetchFn, headers, timeoutMs });
 }

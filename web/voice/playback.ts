@@ -138,13 +138,31 @@ export class SharedVoicePlayback {
 	 */
 	unlockSync(volume: number): AudioContext | undefined {
 		this.#volume = clampVolume(volume);
+		if (this.#ctx?.state === "closed") {
+			this.#clearWatchdog();
+			if (this.#ampFrame !== 0 && typeof cancelAnimationFrame === "function") {
+				cancelAnimationFrame(this.#ampFrame);
+				this.#ampFrame = 0;
+			}
+			for (const source of this.#activeSources) {
+				source.onended = null;
+			}
+			this.#activeSources.clear();
+			this.#nextPlayTime = 0;
+			this.#duckFactor = 1;
+			this.#envelope.reset();
+			this.#ctx = undefined;
+			this.#inputNode = undefined;
+			this.#gainNode = undefined;
+			this.#analyser = undefined;
+		}
 		if (typeof window === "undefined") return undefined;
 		const Ctor =
 			window.AudioContext ??
 			(window as unknown as { readonly webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
 		if (Ctor === undefined) return undefined;
 
-		if (this.#ctx === undefined || this.#ctx.state === "closed") {
+		if (this.#ctx === undefined) {
 			const ctx = new Ctor();
 			const highpass = ctx.createBiquadFilter();
 			highpass.type = "highpass";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,8 +8,13 @@ import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/pi-roam/v1";
 import { SignIns } from "@earendil-works/pi-roam/v1/server/sign-in";
-import { owner as machineOwner, type TestServer, testServer } from "@earendil-works/pi-roam/v1/testing";
-import { VOICE_STT_PATH, VOICE_STATUS_PATH, VOICE_TTS_PATH } from "../contract.ts";
+import {
+	owner as machineOwner,
+	person as invitedPerson,
+	type TestServer,
+	testServer,
+} from "@earendil-works/pi-roam/v1/testing";
+import { VOICE_STT_PATH, VOICE_STATUS_PATH, VOICE_TTS_PATH, VoiceGlossary } from "../contract.ts";
 import { encodeWav16kMono } from "../voice-helpers.ts";
 import {
 	isSafeVoiceName,
@@ -465,5 +470,127 @@ describe("voice-server SSRF, config fallback & HTTP proxy", () => {
 		assert.equal(p1Res.status, 200);
 		assert.deepEqual(await p1Res.json(), { text: "Xin chao" });
 		assert.deepEqual(seenPartials, [true, false]);
+	});
+
+	it("forwards lang=auto to upstream STT, applies per-person glossary only to its owner, and accepts WAVs up to 6MB", async () => {
+		const seenLanguages: string[] = [];
+		mockUpstream = createServer((req, res) => {
+			if (req.url === "/v1/audio/transcriptions" && req.method === "POST") {
+				const chunks: Buffer[] = [];
+				req.on("data", (c: Buffer) => chunks.push(c));
+				req.on("end", () => {
+					const body = Buffer.concat(chunks).toString("latin1");
+					const match = body.match(/name="language"\r\n\r\n([^\r\n]+)/);
+					seenLanguages.push(match?.[1] ?? "<none>");
+					res.writeHead(200, { "Content-Type": "application/json" });
+					res.end(JSON.stringify({ text: "Kiểm tra Play Drive trong bibrom browser" }));
+				});
+				return;
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ ok: true }));
+		});
+		await new Promise<void>((resolve) => mockUpstream!.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockUpstream.address() as AddressInfo).port;
+		process.env.WORK_VOICE_STT_URL = `http://127.0.0.1:${mockPort}`;
+		process.env.WORK_VOICE_STT_MODEL = "nativ-community/cohere-transcribe-2.0-8bit";
+
+		server = await testServer({ plugins: [ROOT] }, context);
+		const owner = await machineOwner(server, context);
+		const spouse = await invitedPerson(server, { name: "Boorin", in: [], role: "viewer" }, context);
+
+		// Configure owner-only personal glossary
+		await (await server.client(owner, context)).root(async (ctx) => {
+			const g = await ctx.get(VoiceGlossary, {});
+			await g.set(
+				{
+					entries: [
+						{ from: "Play Drive", to: "Playwright" },
+						{ from: "bibrom browser", to: "pi-roam-browser" },
+					],
+				},
+				ctx,
+			);
+		}, context);
+
+		const [ownerToken, spouseToken] = await server.host.root(async (ctx) => {
+			const signIns = await ctx.get(SignIns, {});
+			const a = await signIns.issue(
+				{ person: owner.person, name: owner.name, provider: "test", subject: owner.person, label: "owner", kind: "browser" },
+				ctx,
+			);
+			const b = await signIns.issue(
+				{ person: spouse.person, name: spouse.name, provider: "test", subject: spouse.person, label: "spouse", kind: "browser" },
+				ctx,
+			);
+			return [a.token, b.token] as const;
+		}, context);
+
+		const origin = `http://127.0.0.1:${server.port}`;
+		const wav = encodeWav16kMono([new Float32Array(1600)], 16_000);
+
+		// 1. Owner gets lang=auto forwarded AND personal glossary applied
+		const ownerRes = await fetch(`${origin}${VOICE_STT_PATH}?lang=auto`, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${ownerToken}`, Origin: origin, "Content-Type": "audio/wav" },
+			body: wav.slice(),
+		});
+		assert.equal(ownerRes.status, 200);
+		assert.deepEqual(await ownerRes.json(), { text: "Kiểm tra Playwright trong pi-roam-browser" });
+
+		// 2. Spouse does NOT get owner's replacements
+		const spouseRes = await fetch(`${origin}${VOICE_STT_PATH}?lang=auto`, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${spouseToken}`, Origin: origin, "Content-Type": "audio/wav" },
+			body: wav.slice(),
+		});
+		assert.equal(spouseRes.status, 200);
+		assert.deepEqual(await spouseRes.json(), { text: "Kiểm tra Play Drive trong bibrom browser" });
+		assert.deepEqual(seenLanguages, ["auto", "auto"]);
+
+		// 2b. Non-Cohere Whisper models omit `language` field on ?lang=auto so upstream auto-detects
+		process.env.WORK_VOICE_STT_MODEL = "Systran/faster-whisper-small";
+		const whisperAutoRes = await fetch(`${origin}${VOICE_STT_PATH}?lang=auto`, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${spouseToken}`, Origin: origin, "Content-Type": "audio/wav" },
+			body: wav.slice(),
+		});
+		assert.equal(whisperAutoRes.status, 200);
+		assert.equal(seenLanguages.at(-1), "<none>", "stock Whisper must omit language field when lang=auto");
+		process.env.WORK_VOICE_STT_MODEL = "nativ-community/cohere-transcribe-2.0-8bit";
+
+		// 3. 4.5 MB WAV (~140s 16 kHz mono) succeeds under 6 MB limit; 6.2 MB fails with 413
+		const largeWav = encodeWav16kMono([new Float32Array(2_250_000)], 16_000);
+		assert.ok(largeWav.byteLength > 4 * 1024 * 1024 && largeWav.byteLength < 6 * 1024 * 1024);
+		const largeRes = await fetch(`${origin}${VOICE_STT_PATH}?lang=auto`, {
+			method: "POST",
+			headers: { Authorization: `Bearer ${ownerToken}`, Origin: origin, "Content-Type": "audio/wav" },
+			body: largeWav.slice(),
+		});
+		assert.equal(largeRes.status, 200);
+
+		// Exceeding 6 MB Content-Length is rejected immediately with 413 by request.body(MAX_STT_UPLOAD_BYTES)
+		const tooLargeStatus = await new Promise<number>((resolve, reject) => {
+			const req = httpRequest(
+				`${origin}${VOICE_STT_PATH}?lang=auto`,
+				{
+					method: "POST",
+					headers: {
+						Authorization: `Bearer ${ownerToken}`,
+						Origin: origin,
+						"Content-Type": "audio/wav",
+						"Content-Length": String(6 * 1024 * 1024 + 1),
+					},
+				},
+				(res) => {
+					res.resume();
+					req.destroy();
+					resolve(res.statusCode ?? 0);
+				},
+			);
+			req.on("error", reject);
+			req.flushHeaders();
+		});
+		assert.equal(tooLargeStatus, 413);
 	});
 });

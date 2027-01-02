@@ -2,8 +2,10 @@ import {
 	eq,
 	type FacetHost,
 	method,
+	nul,
 	obj,
 	opt,
+	PersonId,
 	type PiRoamPrincipal,
 	queries,
 	query,
@@ -47,6 +49,32 @@ export const SessionVoiceStore = voicePlugin.local("store", {
 	},
 });
 
+export const StoredVoiceGlossary = obj({
+	person: PersonId,
+	entriesJson: str(),
+});
+
+export type StoredVoiceGlossary = Static<typeof StoredVoiceGlossary>;
+
+const PersonVoiceGlossary = voicePlugin.table("person-voice-glossary", {
+	version: 1,
+	columns: {
+		person: PersonId,
+		entriesJson: str(),
+	},
+	key: ["person"],
+});
+
+export const VoiceGlossaryStore = voicePlugin.local("glossary-store", {
+	version: 1,
+	params: {},
+	members: {
+		glossaries: queries(StoredVoiceGlossary, { one: obj({ person: PersonId }) }),
+		read: method(obj({ person: PersonId }), str()),
+		set: method(obj({ person: PersonId, entriesJson: str() }), nul()),
+	},
+});
+
 export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(SessionVoiceStore, (_params, self) => {
 		const table = self.table(SessionVoices);
@@ -73,6 +101,34 @@ export function serveStore(host: FacetHost<PiRoamPrincipal>): void {
 					};
 					tx.put(table, next);
 					return next;
+				}, ctx),
+		};
+	});
+
+	host.serve(VoiceGlossaryStore, (_params, self) => {
+		const table = self.table(PersonVoiceGlossary);
+
+		return {
+			glossaries: self.queries(
+				table,
+				{
+					map: ({ person, entriesJson }) => ({ person, entriesJson }),
+					reads: ["person", "entriesJson"],
+				},
+				{
+					one: ({ person }: { person: PersonId }) =>
+						query(PersonVoiceGlossary).where((row) => eq(row.person, person)),
+				},
+			),
+			read: ({ person }, ctx) =>
+				self.tx(async (tx) => {
+					const row = await tx.get(table, { person });
+					return row?.entriesJson ?? "[]";
+				}, ctx),
+			set: ({ person, entriesJson }, ctx) =>
+				self.tx(async (tx) => {
+					tx.put(table, { person, entriesJson });
+					return null;
 				}, ctx),
 		};
 	});

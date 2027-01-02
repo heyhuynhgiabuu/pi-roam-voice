@@ -9,6 +9,15 @@ export {
 	type VoiceChatTarget,
 } from "./voice/engine.ts";
 export {
+	clearKeptRealtime,
+	KEPT_REPLAY_WINDOW_MS,
+	KEPT_RESUME_TTL_MS,
+	type KeptRealtimeCursor,
+	type KeptRealtimeVoice,
+	readKeptRealtime,
+	writeKeptRealtime,
+} from "./voice/kept.ts";
+export {
 	clearAllSessionVoicePhases,
 	extractSessionFromVoiceKey,
 	installPhaseBridge,

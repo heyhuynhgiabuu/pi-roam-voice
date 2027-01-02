@@ -3,9 +3,11 @@ import { drawnInput, inputAuthor, saidParts } from "@earendil-works/pi-roam/v1/h
 export type VoicePhase = "idle" | "listening" | "thinking" | "speaking";
 export type VoiceLang = "auto" | "vi-VN" | "en-US";
 
-/** Resolves a `VoiceLang` preference to the STT query code (`"vi"` handles Vietnamese + English tech loanwords). */
-export function resolveSttLang(lang: VoiceLang): "vi" | "en" {
-	return lang === "en-US" ? "en" : "vi";
+/** Resolves a `VoiceLang` preference to the STT query code (`"auto"` passes through to multilingual models like Cohere 2.0). */
+export function resolveSttLang(lang: VoiceLang): "auto" | "vi" | "en" {
+	if (lang === "en-US") return "en";
+	if (lang === "vi-VN") return "vi";
+	return "auto";
 }
 
 /** Resolves a `VoiceLang` preference to a valid BCP-47 tag for browser Web Speech & speechSynthesis. */
@@ -678,9 +680,16 @@ export const VAD_CLOSE_RATIO = 0.65;
 export const VAD_ONSET_MS = 90;
 export const VAD_MIN_VOICED_MS = 200;
 export const VAD_SILENCE_MS = 800;
-export const VAD_DICTATE_SILENCE_MS = 1200;
+export const VAD_DICTATE_SILENCE_MS = 1_250;
+export const DICTATE_IDLE_TIMEOUT_MS = 12_000;
 export const VAD_PREROLL_MS = 500;
 export const VAD_MAX_UTTERANCE_MS = 60_000;
+export const MAX_DICTATE_SECONDS = 120;
+export const VAD_PIECE_MIN_MS = 10_000;
+export const VAD_PIECE_MAX_MS = 24_000;
+export const VAD_PIECE_PAUSE_MS = 260;
+export const VAD_PIECE_QUIET_SEARCH_MS = 6_000;
+export const UNFINISHED_HOLD_MS = 6_000;
 export const ECHO_TAIL_MS = 3000;
 export const ECHO_GUARD_MS = 500;
 
@@ -707,6 +716,12 @@ export type VadObservation =
 	| { readonly kind: "quiet"; readonly rms: number; readonly level: number }
 	| { readonly kind: "speech_start"; readonly rms: number; readonly level: number }
 	| { readonly kind: "speaking"; readonly rms: number; readonly level: number }
+	| {
+			readonly kind: "speech_piece";
+			readonly chunks: readonly Float32Array[];
+			readonly rms: number;
+			readonly level: number;
+	  }
 	| { readonly kind: "speech_end"; readonly chunks: readonly Float32Array[]; readonly rms: number; readonly level: number };
 
 export type AdaptiveVadOptions = {
@@ -715,10 +730,18 @@ export type AdaptiveVadOptions = {
 	readonly onsetMs?: number;
 	readonly prerollMs?: number;
 	readonly maxUtteranceMs?: number;
+	/** Minimum piece duration before a natural micro-pause triggers a mid-utterance `speech_piece` split. */
+	readonly pieceMinMs?: number;
+	/** Maximum piece duration before forcing a split at the quietest frame in `pieceQuietSearchMs`. */
+	readonly pieceMaxMs?: number;
+	/** Minimum pause duration (ms, below `silenceMs`) required to arm a pause-aligned piece split. */
+	readonly piecePauseMs?: number;
+	/** Trailing search window (ms) scanned for the quietest frame on a forced `pieceMaxMs` split. */
+	readonly pieceQuietSearchMs?: number;
 };
 
 /**
- * Pure asymmetric-floor voice activity detector.
+ * Pure asymmetric-floor voice activity detector with optional pause-aligned piece splitting.
  * Floor decays fast on silence (0.3s) and rises slowly (8s) only while not speaking,
  * evaluated before each frame updates the floor so quiet speech never locks out the mic.
  */
@@ -728,16 +751,27 @@ export class AdaptiveVad {
 	readonly #onsetMs: number;
 	readonly #prerollMs: number;
 	readonly #maxUtteranceMs: number;
+	readonly #pieceMinMs: number;
+	readonly #pieceMaxMs: number;
+	readonly #piecePauseMs: number;
+	readonly #pieceQuietSearchMs: number;
 
 	#floor: number | undefined;
 	#speechActive = false;
 	#onsetAccMs = 0;
 	#voicedMs = 0;
-	#utteranceMs = 0;
+	#pieceMs = 0;
+	#totalUtteranceMs = 0;
 	#silenceAccMs = 0;
+	#piecePaused = false;
+	#emittedPieceInUtterance = false;
 	#gatedUntilMs = 0;
 	readonly #preRoll: Float32Array[] = [];
+	readonly #preRollRms: number[] = [];
+	readonly #preRollDurMs: number[] = [];
 	#chunks: Float32Array[] = [];
+	#chunkRms: number[] = [];
+	#chunkDurMs: number[] = [];
 
 	constructor(options?: AdaptiveVadOptions) {
 		this.#silenceMs = options?.silenceMs ?? VAD_SILENCE_MS;
@@ -745,6 +779,10 @@ export class AdaptiveVad {
 		this.#onsetMs = options?.onsetMs ?? VAD_ONSET_MS;
 		this.#prerollMs = options?.prerollMs ?? VAD_PREROLL_MS;
 		this.#maxUtteranceMs = options?.maxUtteranceMs ?? VAD_MAX_UTTERANCE_MS;
+		this.#pieceMinMs = options?.pieceMinMs ?? 0;
+		this.#pieceMaxMs = options?.pieceMaxMs ?? 0;
+		this.#piecePauseMs = options?.piecePauseMs ?? VAD_PIECE_PAUSE_MS;
+		this.#pieceQuietSearchMs = options?.pieceQuietSearchMs ?? VAD_PIECE_QUIET_SEARCH_MS;
 	}
 
 	get floor(): number {
@@ -759,6 +797,10 @@ export class AdaptiveVad {
 		return this.#chunks;
 	}
 
+	get emittedPieceInUtterance(): boolean {
+		return this.#emittedPieceInUtterance;
+	}
+
 	/** Gates incoming frames until `untilMs` and flushes any buffered pre-roll audio. */
 	setGatedUntil(untilMs: number): void {
 		this.#gatedUntilMs = Math.max(this.#gatedUntilMs, untilMs);
@@ -768,12 +810,19 @@ export class AdaptiveVad {
 	/** Clears buffered pre-roll and in-progress utterance without resetting learned ambient floor. */
 	flushUtterance(): void {
 		this.#preRoll.length = 0;
+		this.#preRollRms.length = 0;
+		this.#preRollDurMs.length = 0;
 		this.#chunks = [];
+		this.#chunkRms = [];
+		this.#chunkDurMs = [];
 		this.#speechActive = false;
 		this.#onsetAccMs = 0;
 		this.#voicedMs = 0;
-		this.#utteranceMs = 0;
+		this.#pieceMs = 0;
+		this.#totalUtteranceMs = 0;
 		this.#silenceAccMs = 0;
+		this.#piecePaused = false;
+		this.#emittedPieceInUtterance = false;
 	}
 
 	/** Resets both utterance state and ambient floor (used on mic reopen or stop). */
@@ -789,12 +838,25 @@ export class AdaptiveVad {
 	 */
 	beginSpeechFrom(chunks: readonly Float32Array[], voicedMs: number): void {
 		this.#preRoll.length = 0;
+		this.#preRollRms.length = 0;
+		this.#preRollDurMs.length = 0;
 		this.#chunks = [...chunks];
+		const perChunkMs = chunks.length > 0 ? voicedMs / chunks.length : 0;
+		this.#chunkRms = chunks.map((chunk) => {
+			if (chunk.length === 0) return 0;
+			let sumSq = 0;
+			for (let i = 0; i < chunk.length; i++) sumSq += chunk[i]! * chunk[i]!;
+			return Math.sqrt(sumSq / chunk.length);
+		});
+		this.#chunkDurMs = chunks.map(() => perChunkMs);
 		this.#speechActive = true;
 		this.#onsetAccMs = voicedMs;
 		this.#voicedMs = voicedMs;
-		this.#utteranceMs = voicedMs;
+		this.#pieceMs = voicedMs;
+		this.#totalUtteranceMs = voicedMs;
 		this.#silenceAccMs = 0;
+		this.#piecePaused = false;
+		this.#emittedPieceInUtterance = false;
 		this.#gatedUntilMs = 0;
 	}
 
@@ -805,7 +867,12 @@ export class AdaptiveVad {
 		}
 	}
 
-	observe(frame: Float32Array, sampleRate: number, nowMs: number): VadObservation {
+	observe(
+		frame: Float32Array,
+		sampleRate: number,
+		nowMs: number,
+		opts?: { readonly allowPieceSplit?: boolean },
+	): VadObservation {
 		if (nowMs < this.#gatedUntilMs) {
 			// Discard echo-tail audio completely so it neither poisons floor nor leaks into preRoll.
 			if (this.#preRoll.length > 0 || this.#speechActive || this.#onsetAccMs > 0) {
@@ -842,17 +909,30 @@ export class AdaptiveVad {
 
 		if (!this.#speechActive) {
 			this.#preRoll.push(frame);
-			if (this.#preRoll.length > preRollFrames) this.#preRoll.shift();
+			this.#preRollRms.push(rms);
+			this.#preRollDurMs.push(frameMs);
+			if (this.#preRoll.length > preRollFrames) {
+				this.#preRoll.shift();
+				this.#preRollRms.shift();
+				this.#preRollDurMs.shift();
+			}
 
 			if (rms >= openThreshold) {
 				this.#onsetAccMs += frameMs;
 				if (this.#onsetAccMs >= this.#onsetMs) {
 					this.#speechActive = true;
 					this.#voicedMs = this.#onsetAccMs;
-					this.#utteranceMs = this.#onsetAccMs;
+					this.#pieceMs = this.#onsetAccMs;
+					this.#totalUtteranceMs = this.#onsetAccMs;
 					this.#silenceAccMs = 0;
+					this.#piecePaused = false;
+					this.#emittedPieceInUtterance = false;
 					this.#chunks = [...this.#preRoll];
+					this.#chunkRms = [...this.#preRollRms];
+					this.#chunkDurMs = [...this.#preRollDurMs];
 					this.#preRoll.length = 0;
+					this.#preRollRms.length = 0;
+					this.#preRollDurMs.length = 0;
 					return { kind: "speech_start", rms, level };
 				}
 			} else {
@@ -862,22 +942,90 @@ export class AdaptiveVad {
 		}
 
 		this.#chunks.push(frame);
-		this.#utteranceMs += frameMs;
+		this.#chunkRms.push(rms);
+		this.#chunkDurMs.push(frameMs);
+		this.#pieceMs += frameMs;
+		this.#totalUtteranceMs += frameMs;
+
+		const allowPieceSplit = opts?.allowPieceSplit !== false;
+		const pieceSplitEnabled = allowPieceSplit && this.#pieceMaxMs > 0 && this.#pieceMinMs > 0;
+		let pauseSplitReady = false;
+
 		if (rms >= closeThreshold) {
+			const wasPaused = this.#piecePaused;
 			this.#voicedMs += frameMs;
 			this.#silenceAccMs = 0;
+			this.#piecePaused = false;
+			if (pieceSplitEnabled && wasPaused && this.#pieceMs - frameMs >= this.#pieceMinMs && this.#chunks.length > 1) {
+				pauseSplitReady = true;
+			}
 		} else {
 			this.#silenceAccMs += frameMs;
+			if (pieceSplitEnabled && this.#silenceAccMs >= this.#piecePauseMs) {
+				this.#piecePaused = true;
+			}
 		}
 
-		if (this.#silenceAccMs >= this.#silenceMs || this.#utteranceMs >= this.#maxUtteranceMs) {
+		// Always check full utterance completion (silence or total-duration cap) before splitting a piece.
+		if (this.#silenceAccMs >= this.#silenceMs || this.#totalUtteranceMs >= this.#maxUtteranceMs) {
 			const captured = this.#chunks;
-			const wasVoiced = this.#voicedMs >= this.#minVoicedMs;
+			const shouldEmit = (this.#voicedMs >= this.#minVoicedMs || this.#emittedPieceInUtterance) && captured.length > 0;
 			this.flushUtterance();
-			if (wasVoiced && captured.length > 0) {
+			if (shouldEmit) {
 				return { kind: "speech_end", chunks: captured, rms, level };
 			}
 			return { kind: "quiet", rms, level };
+		}
+
+		if (pauseSplitReady) {
+			// Retain one preceding quiet frame as lead-in so voiceless plosives (p/t/k/ch/tr) aren't clipped.
+			const splitIdx = this.#chunks.length > 2 ? this.#chunks.length - 2 : this.#chunks.length - 1;
+			const piece = this.#chunks.slice(0, splitIdx);
+			this.#chunks = this.#chunks.slice(splitIdx);
+			this.#chunkRms = this.#chunkRms.slice(splitIdx);
+			this.#chunkDurMs = this.#chunkDurMs.slice(splitIdx);
+			let remainingMs = 0;
+			for (const d of this.#chunkDurMs) remainingMs += d;
+			this.#pieceMs = remainingMs;
+			this.#voicedMs = frameMs;
+			this.#emittedPieceInUtterance = true;
+			return { kind: "speech_piece", chunks: piece, rms, level };
+		}
+
+		if (pieceSplitEnabled && this.#pieceMs >= this.#pieceMaxMs && this.#chunks.length > 1) {
+			let scannedMs = 0;
+			let searchStart = this.#chunks.length - 1;
+			while (searchStart > 1 && scannedMs < this.#pieceQuietSearchMs) {
+				scannedMs += this.#chunkDurMs[searchStart] ?? frameMs;
+				searchStart -= 1;
+			}
+			let quietIdx = searchStart;
+			let quietRms = this.#chunkRms[quietIdx] ?? Number.POSITIVE_INFINITY;
+			for (let i = searchStart + 1; i < this.#chunks.length; i++) {
+				const candidate = this.#chunkRms[i] ?? Number.POSITIVE_INFINITY;
+				if (candidate < quietRms) {
+					quietRms = candidate;
+					quietIdx = i;
+				}
+			}
+			// Keep at least 1 chunk in piece 1 and 1 chunk in piece 2.
+			const splitIdx = Math.max(1, Math.min(this.#chunks.length - 1, quietIdx));
+			const piece = this.#chunks.slice(0, splitIdx);
+			this.#chunks = this.#chunks.slice(splitIdx);
+			this.#chunkRms = this.#chunkRms.slice(splitIdx);
+			this.#chunkDurMs = this.#chunkDurMs.slice(splitIdx);
+			let remainingMs = 0;
+			let remainingVoicedMs = 0;
+			for (let i = 0; i < this.#chunkDurMs.length; i++) {
+				const d = this.#chunkDurMs[i]!;
+				remainingMs += d;
+				if ((this.#chunkRms[i] ?? 0) >= closeThreshold) remainingVoicedMs += d;
+			}
+			this.#pieceMs = remainingMs;
+			this.#voicedMs = remainingVoicedMs;
+			this.#piecePaused = false;
+			this.#emittedPieceInUtterance = true;
+			return { kind: "speech_piece", chunks: piece, rms, level };
 		}
 
 		return { kind: "speaking", rms, level };
@@ -1246,6 +1394,211 @@ export function isStopVoiceCommand(text: string): boolean {
 	return STOP_VOICE_COMMAND_RE.test(trimmed);
 }
 
+// ---------------------------------------------------------------------------
+// Mid-thought / Unfinished Utterance Detector (Vietnamese + English)
+// Distilled from badlogic/pi-roam-voice cues.rs, tuned against Vietnamese sentence-final particles.
+// ---------------------------------------------------------------------------
+
+const UNFINISHED_HESITATIONS = new Set([
+	"uh",
+	"um",
+	"uhm",
+	"umm",
+	"er",
+	"erm",
+	"hm",
+	"hmm",
+	"mm",
+	"mmm",
+	"ờ",
+	"ừm",
+	"hừm",
+	"ơ",
+]);
+
+const UNFINISHED_EN_WORDS = new Set([
+	"and",
+	"but",
+	"or",
+	"because",
+	"the",
+	"to",
+	"my",
+	"your",
+	"our",
+	"their",
+	"i",
+	"we",
+	"they",
+	"he",
+	"she",
+	"if",
+	"of",
+	"at",
+	"for",
+	"with",
+	"so",
+	"it's",
+	"i'm",
+	"i've",
+	"i'd",
+	"there's",
+	"we're",
+	"they're",
+	"when",
+	"while",
+	"although",
+	"about",
+	"into",
+]);
+
+const EN_COMPLETE_BEFORE_SO = new Set(["think", "hope", "guess", "suppose", "not", "just", "do", "does", "did"]);
+
+const UNFINISHED_VI_WORDS = new Set([
+	"và",
+	"nhưng",
+	"vì",
+	"nếu",
+	"thì",
+	"để",
+	"của",
+	"hoặc",
+	"những",
+	"các",
+	"đang",
+	"sẽ",
+	"rằng",
+	"bởi",
+	"cũng",
+]);
+
+const UNFINISHED_VI_BIGRAMS = new Set([
+	"nhưng mà",
+	"tại vì",
+	"bởi vì",
+	"kiểu như",
+	"ví dụ",
+	"như là",
+	"nghĩa là",
+	"tức là",
+	"tuy nhiên",
+	"mặc dù",
+	"hay là",
+	"hoặc là",
+	"cho nên",
+	"vậy thì",
+	"thế thì",
+]);
+
+const VI_QUANTIFIERS_BEFORE_NOUN = new Set([
+	"một",
+	"hai",
+	"ba",
+	"bốn",
+	"năm",
+	"sáu",
+	"bảy",
+	"tám",
+	"chín",
+	"mười",
+	"trăm",
+	"nghìn",
+	"ngàn",
+	"mấy",
+	"vài",
+	"nhiều",
+	"mỗi",
+	"ít",
+	"từng",
+	"cả",
+	"mọi",
+	"đôi",
+	"chục",
+]);
+
+const VI_COMPLETE_BEFORE_NEN = new Set(["không", "rất", "cũng", "chưa", "chẳng", "khó", "đều"]);
+const UNFINISHED_OPENERS = new Set(["then", "now", "well", "maybe", "rồi", "xong"]);
+const UNFINISHED_ANSWERS = new Set(["okay", "ok", "yeah", "yes", "oh", "ừ", "vâng", "dạ", "à"]);
+const VIETNAMESE_DIACRITIC_RE =
+	/[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i;
+
+/**
+ * Whether a realtime voice transcript clearly broke off mid-thought (ending in a hesitation,
+ * dangling conjunction/article/classifier, or opener-only phrase) so the engine should wait
+ * briefly for continuation instead of firing `chat.send()` immediately.
+ * Deliberately excludes bare Vietnamese sentence-final particles (`mà`, `với`, `à`) and
+ * quantified nouns (`lấy hai cái`, `không nên`, `bình an`, `I think so`).
+ */
+export function isUnfinishedUtterance(text: string): boolean {
+	const trimmed = text.trim();
+	if (trimmed.length === 0) return false;
+	if (isStopVoiceCommand(trimmed)) return false;
+	if (/[?!]$/.test(trimmed)) return false;
+
+	const stripped = trimmed.replace(/[.,…—–\-;:]+$/g, "").trim();
+	if (stripped.length === 0) return false;
+
+	const rawWords = stripped
+		.normalize("NFC")
+		.toLowerCase()
+		.match(/[\p{L}\p{N}][\p{L}\p{N}'’-]*/gu);
+	if (rawWords === null || rawWords.length === 0) return false;
+	const words = rawWords.map((w) => w.replace(/’/g, "'"));
+
+	const last = words.at(-1)!;
+	const prev = words.length >= 2 ? words.at(-2) : undefined;
+	const bigram = prev !== undefined ? `${prev} ${last}` : "";
+
+	if (UNFINISHED_HESITATIONS.has(last)) return true;
+	if (bigram.length > 0 && UNFINISHED_VI_BIGRAMS.has(bigram)) return true;
+	if (UNFINISHED_VI_WORDS.has(last)) return true;
+
+	if (last === "là") {
+		return prev !== "bàn";
+	}
+	if (last === "nên") {
+		return prev === undefined || !VI_COMPLETE_BEFORE_NEN.has(prev);
+	}
+	if (last === "cái" || last === "kiểu") {
+		if (prev !== undefined && (VI_QUANTIFIERS_BEFORE_NOUN.has(prev) || /^\d+$/.test(prev))) {
+			return false;
+		}
+		return true;
+	}
+	if (last === "so") {
+		return prev === undefined || !EN_COMPLETE_BEFORE_SO.has(prev);
+	}
+	if (last === "a" || last === "an") {
+		// Avoid false positives on Vietnamese phrases like "phương án A", "bình an", "công an".
+		return !VIETNAMESE_DIACRITIC_RE.test(stripped) && words.length >= 2;
+	}
+	if (UNFINISHED_EN_WORDS.has(last)) return true;
+
+	// Opener-only utterances like "And then" or "Ừm rồi" (excluding complete replies ending in an answer like "I'm okay" / "Thì ok").
+	if (!UNFINISHED_ANSWERS.has(last)) {
+		const nonAnswers = words.filter((w) => !UNFINISHED_ANSWERS.has(w));
+		if (nonAnswers.length > 0) {
+			const hasWantsMore = nonAnswers.some(
+				(w) => UNFINISHED_HESITATIONS.has(w) || UNFINISHED_EN_WORDS.has(w) || UNFINISHED_VI_WORDS.has(w),
+			);
+			if (
+				hasWantsMore &&
+				nonAnswers.every(
+					(w) =>
+						UNFINISHED_HESITATIONS.has(w) ||
+						UNFINISHED_EN_WORDS.has(w) ||
+						UNFINISHED_VI_WORDS.has(w) ||
+						UNFINISHED_OPENERS.has(w),
+				)
+			) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 /**
  * Confirms whether a transcript heard during a ducked barge-in represents genuine user speech.
  * Whole-utterance stop commands always confirm; on speakers/unknown output, 1-2 word snippets
@@ -1298,4 +1651,126 @@ export function extractTrailingCaption(text: string, maxChars = 96): string {
 	const firstSpace = slice.indexOf(" ");
 	const clean = firstSpace > 0 && firstSpace < Math.floor(maxChars * 0.35) ? slice.slice(firstSpace + 1) : slice;
 	return `…${clean.trimStart()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Per-Person Personal Voice Vocabulary (0ms Unicode-boundary replacement)
+// ---------------------------------------------------------------------------
+
+export type VoiceGlossaryEntry = {
+	readonly from: string;
+	readonly to: string;
+};
+
+export const MAX_GLOSSARY_ENTRIES = 100;
+export const MAX_GLOSSARY_TERM_CHARS = 80;
+
+const WORD_CHAR_START_RE = /^[\p{L}\p{M}\p{N}]/u;
+const WORD_CHAR_END_RE = /[\p{L}\p{M}\p{N}]$/u;
+
+function escapeRegexLiteral(raw: string): string {
+	return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function collapseWhitespace(raw: string): string {
+	return raw.normalize("NFC").replace(/\s+/g, " ").trim();
+}
+
+/** Validates and normalizes personal voice glossary entries (throws on oversized or malformed inputs). */
+export function validateVoiceGlossary(entries: readonly VoiceGlossaryEntry[]): readonly VoiceGlossaryEntry[] {
+	if (entries.length > MAX_GLOSSARY_ENTRIES) {
+		throw new Error(`work.voice: vocabulary supports at most ${MAX_GLOSSARY_ENTRIES} entries`);
+	}
+	const deduped = new Map<string, VoiceGlossaryEntry>();
+	for (const entry of entries) {
+		const from = collapseWhitespace(entry.from);
+		const to = collapseWhitespace(entry.to);
+		if (from.length === 0 || to.length === 0) {
+			throw new Error("work.voice: vocabulary entries must have non-empty 'from' and 'to' values");
+		}
+		if (from.length > MAX_GLOSSARY_TERM_CHARS || to.length > MAX_GLOSSARY_TERM_CHARS) {
+			throw new Error(`work.voice: vocabulary terms must be at most ${MAX_GLOSSARY_TERM_CHARS} characters`);
+		}
+		deduped.set(from.toLowerCase(), { from, to });
+	}
+	return [...deduped.values()];
+}
+
+/** Leniently parses persisted JSON glossary payloads, skipping invalid entries instead of crashing STT. */
+export function parseVoiceGlossaryJson(raw: string | undefined): readonly VoiceGlossaryEntry[] {
+	if (raw === undefined || raw.trim().length === 0) return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed)) return [];
+	const deduped = new Map<string, VoiceGlossaryEntry>();
+	for (const item of parsed) {
+		if (deduped.size >= MAX_GLOSSARY_ENTRIES) break;
+		if (item === null || typeof item !== "object") continue;
+		const rec = item as { readonly from?: unknown; readonly to?: unknown };
+		if (typeof rec.from !== "string" || typeof rec.to !== "string") continue;
+		const from = collapseWhitespace(rec.from);
+		const to = collapseWhitespace(rec.to);
+		if (
+			from.length === 0 ||
+			to.length === 0 ||
+			from.length > MAX_GLOSSARY_TERM_CHARS ||
+			to.length > MAX_GLOSSARY_TERM_CHARS
+		) {
+			continue;
+		}
+		deduped.set(from.toLowerCase(), { from, to });
+	}
+	return [...deduped.values()];
+}
+
+export function serializeVoiceGlossary(entries: readonly VoiceGlossaryEntry[]): string {
+	return JSON.stringify(entries.map(({ from, to }) => ({ from, to })));
+}
+
+/**
+ * Applies single-pass, Unicode-boundary-safe deterministic replacements to an STT transcript.
+ * Longest `from` phrases match first; replacements never chain into one another.
+ */
+export function applyVoiceGlossary(text: string, entries: readonly VoiceGlossaryEntry[]): string {
+	if (text.length === 0 || entries.length === 0) return text;
+
+	const deduped = new Map<string, VoiceGlossaryEntry>();
+	for (const entry of entries) {
+		if (deduped.size >= MAX_GLOSSARY_ENTRIES) break;
+		const from = collapseWhitespace(entry.from);
+		const to = collapseWhitespace(entry.to);
+		if (from.length === 0 || to.length === 0) continue;
+		if (from.length > MAX_GLOSSARY_TERM_CHARS || to.length > MAX_GLOSSARY_TERM_CHARS) continue;
+		deduped.set(from.toLowerCase(), { from, to });
+	}
+	if (deduped.size === 0) return text;
+
+	const sorted = [...deduped.values()].sort((a, b) => b.from.length - a.from.length);
+	const lookup = new Map<string, string>();
+	const branches: string[] = [];
+
+	for (const { from, to } of sorted) {
+		lookup.set(from.toLowerCase(), to);
+		const escaped = from.split(" ").map(escapeRegexLiteral).join("\\s+");
+		const lead = WORD_CHAR_START_RE.test(from) ? "(?<![\\p{L}\\p{M}\\p{N}])" : "(?<!\\S)";
+		const trail = WORD_CHAR_END_RE.test(from)
+			? "(?![\\p{L}\\p{M}\\p{N}])"
+			: '(?=$|[\\s.,!?;:)"\'\\]\\u3001\\u3002])';
+		branches.push(`${lead}${escaped}${trail}`);
+	}
+
+	const pattern = new RegExp(branches.join("|"), "giu");
+	const normalized = text.normalize("NFC");
+	let changed = false;
+	const replaced = normalized.replace(pattern, (matched) => {
+		const replacement = lookup.get(collapseWhitespace(matched).toLowerCase());
+		if (replacement === undefined) return matched;
+		changed = true;
+		return replacement;
+	});
+	return changed ? replaced : text;
 }

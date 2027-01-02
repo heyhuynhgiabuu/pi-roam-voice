@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
 	AdaptiveVad,
+	applyVoiceGlossary,
 	BARGE_IN_ECHO_CORR_THRESHOLD,
 	BARGE_IN_MAX_RMS,
 	BARGE_IN_MIN_RMS_HEADSET,
@@ -22,13 +23,16 @@ import {
 	isWhisperHallucination,
 	isWornHeadsetDevice,
 	latestFinalAssistantReply,
+	MAX_GLOSSARY_ENTRIES,
 	meaningfulTranscript,
 	MicEnvelopeAccumulator,
 	microphoneErrorMessage,
+	parseVoiceGlossaryJson,
 	PlaybackEnvelopeRef,
 	pcm16ToFloat32,
 	resolveSpeechLang,
 	resolveSttLang,
+	serializeVoiceGlossary,
 	speechOpenThreshold,
 	splitEvenPcmBytes,
 	stripMarkdownForSpeech,
@@ -37,6 +41,7 @@ import {
 	toolProgressPhrase,
 	VAD_MAX_LEVEL,
 	VAD_MIN_LEVEL,
+	validateVoiceGlossary,
 } from "../voice-helpers.ts";
 
 describe("voice-helpers", () => {
@@ -603,7 +608,7 @@ describe("voice-helpers", () => {
 	});
 
 	it("classifies active/nested/waiting tools, resolves bilingual auto language, and supports safe earlyFirstClause flushing", () => {
-		assert.equal(resolveSttLang("auto"), "vi");
+		assert.equal(resolveSttLang("auto"), "auto");
 		assert.equal(resolveSttLang("vi-VN"), "vi");
 		assert.equal(resolveSttLang("en-US"), "en");
 		assert.equal(resolveSpeechLang("auto"), "vi-VN");
@@ -683,6 +688,79 @@ describe("voice-helpers", () => {
 			f2.sentences,
 			["Second sentence streams cleanly."],
 			"odd backtick inside closed fence in prefix must not stall subsequent streamed sentences",
+		);
+	});
+
+	it("applies personal voice glossary with Unicode boundaries, longest-match priority, non-chaining, and validation", () => {
+		const entries = validateVoiceGlossary([
+			{ from: "  bibrom  ", to: "pi-roam" },
+			{ from: "bibrom browser", to: "pi-roam-browser" },
+			{ from: "Play Drive", to: "Playwright" },
+			{ from: "clo", to: "Claude" },
+			{ from: "di ra", to: "Jira" },
+			{ from: ".pi", to: ".pi/config" },
+		]);
+		assert.equal(entries.length, 6);
+
+		// Real bilingual utterance: longest match wins ("bibrom browser" before "bibrom")
+		assert.equal(
+			applyVoiceGlossary(
+				"Kiểm tra hộ tao cái Play Drive trong bibrom browser rồi báo trên di ra nhé",
+				entries,
+			),
+			"Kiểm tra hộ tao cái Playwright trong pi-roam-browser rồi báo trên Jira nhé",
+		);
+
+		// Unicode word boundaries protect substrings and Vietnamese diacritics (NFC & NFD)
+		assert.equal(
+			applyVoiceGlossary("cloning không phải clo, và đi ra ngoài không phải di ra", entries),
+			"cloning không phải Claude, và đi ra ngoài không phải Jira",
+		);
+		const nfdText = "đi ra ngoài".normalize("NFD");
+		assert.equal(applyVoiceGlossary(nfdText, [{ from: "di ra", to: "Jira" }]), nfdText);
+		// Cross-form NFC/NFD Vietnamese match succeeds (e.g. NFD transcript + NFC glossary entry)
+		assert.equal(
+			applyVoiceGlossary("đến sài gòn nhé".normalize("NFD"), [{ from: "sài gòn", to: "Sài Gòn" }]),
+			"đến Sài Gòn nhé",
+		);
+
+		// Non-chaining single pass: A -> B and B -> C must not turn A into C
+		assert.equal(
+			applyVoiceGlossary("alpha beta", [
+				{ from: "alpha", to: "beta" },
+				{ from: "beta", to: "gamma" },
+			]),
+			"beta gamma",
+		);
+
+		// Punctuation-leading & symbol-ending terms match before sentence punctuation without eating adjacent words
+		assert.equal(applyVoiceGlossary("mở .pi ngay", entries), "mở .pi/config ngay");
+		assert.equal(
+			applyVoiceGlossary("Mình dùng c++, rất nhanh. Viết c#. Không đổi c++foo.", [
+				{ from: "c++", to: "C++" },
+				{ from: "c#", to: "C#" },
+			]),
+			"Mình dùng C++, rất nhanh. Viết C#. Không đổi c++foo.",
+		);
+
+		// Serialization round-trip + lenient parsing skips malformed items
+		const rawJson = serializeVoiceGlossary(entries);
+		assert.deepEqual(parseVoiceGlossaryJson(rawJson), entries);
+		assert.deepEqual(parseVoiceGlossaryJson("not-json"), []);
+		assert.deepEqual(
+			parseVoiceGlossaryJson(JSON.stringify([{ from: "", to: "x" }, { from: "ok", to: "OK" }, null])),
+			[{ from: "ok", to: "OK" }],
+		);
+
+		// Validation rejects empty, oversized, and >100 entries
+		assert.throws(() => validateVoiceGlossary([{ from: "   ", to: "x" }]), /non-empty/i);
+		assert.throws(() => validateVoiceGlossary([{ from: "a".repeat(81), to: "x" }]), /at most 80/i);
+		assert.throws(
+			() =>
+				validateVoiceGlossary(
+					Array.from({ length: MAX_GLOSSARY_ENTRIES + 1 }, (_, i) => ({ from: `w${i}`, to: `W${i}` })),
+				),
+			/at most 100/i,
 		);
 	});
 });

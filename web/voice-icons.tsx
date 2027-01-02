@@ -1,5 +1,23 @@
 import styles from "./voice.module.css";
 
+/** Microphone paired with text lines: visually distinct from plain mute/unmute mic. */
+export function DictateGlyph() {
+	return (
+		<svg
+			aria-hidden="true"
+			className={styles.svgIcon}
+			fill="none"
+			stroke="currentColor"
+			strokeLinecap="round"
+			strokeWidth="2"
+			viewBox="0 0 24 24"
+		>
+			<rect height="10" rx="2.5" width="5" x="4.5" y="3" />
+			<path d="M1.5 11a5.5 5.5 0 0 0 11 0M7 16.5v4.5M15 5h7.5M16.5 10.5h6M15 16h5" />
+		</svg>
+	);
+}
+
 export function MicGlyph() {
 	return (
 		<svg aria-hidden="true" className={styles.svgIcon} fill="none" viewBox="0 0 24 24">
@@ -59,17 +77,6 @@ export function StopSquareGlyph() {
 	return (
 		<svg aria-hidden="true" className={styles.svgIcon} fill="none" viewBox="0 0 24 24">
 			<rect fill="currentColor" height="10" rx="2" width="10" x="7" y="7" />
-		</svg>
-	);
-}
-
-export function PhoneOffGlyph() {
-	return (
-		<svg aria-hidden="true" className={styles.svgIcon} fill="none" viewBox="0 0 24 24">
-			<path
-				d="M12 9c-2.6 0-5 .6-7.2 1.7-.5.2-.8.7-.8 1.3v2.5c0 .8.8 1.3 1.5 1l2.8-1.1c.4-.2.7-.6.7-1.1v-1.2c1-.2 2-.3 3-.3s2 .1 3 .3v1.2c0 .5.3.9.7 1.1l2.8 1.1c.7.3 1.5-.2 1.5-1V12c0-.6-.3-1.1-.8-1.3C17 9.6 14.6 9 12 9Z"
-				fill="currentColor"
-			/>
 		</svg>
 	);
 }

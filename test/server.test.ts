@@ -19,7 +19,7 @@ import {
 	testServer,
 	within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { SessionVoice } from "../contract.ts";
+import { SessionVoice, VoiceGlossary } from "../contract.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 
@@ -127,6 +127,71 @@ describe("work.voice server SessionVoice", () => {
 			await assert.rejects(() => vEng.set({ voiceId: "; rm -rf /" }, ctx), /invalid|args/i);
 			await assert.rejects(() => vEng.set({ lang: "not a valid tag!" }, ctx), /invalid|args|pattern/i);
 			await assert.rejects(() => vEng.set({ lang: "x" }, ctx), /invalid|args|min/i);
+		});
+	});
+
+	it("isolates per-person VoiceGlossary strictly between users and validates entries", async () => {
+		server = await testServer({ plugins: [ROOT] }, context);
+		const owner = await machineOwner(server, context);
+		const spouse = await invitedPerson(server, { name: "Boorin", in: [], role: "viewer" }, context);
+
+		await as(owner, async (ctx) => {
+			const g = await ctx.get(VoiceGlossary, {});
+			assert.deepEqual(await until(g.entries, (v) => Array.isArray(v), within("initial owner glossary", ctx)), []);
+			await g.set(
+				{
+					entries: [
+						{ from: "bibrom", to: "pi-roam" },
+						{ from: "Play Drive", to: "Playwright" },
+					],
+				},
+				ctx,
+			);
+			const saved = await until(g.entries, (v) => v.length === 2, within("owner saved glossary", ctx));
+			assert.deepEqual(saved, [
+				{ from: "bibrom", to: "pi-roam" },
+				{ from: "Play Drive", to: "Playwright" },
+			]);
+
+			// Rejects whitespace-only terms, >80-char terms, and >100 entries
+			await assert.rejects(() => g.set({ entries: [{ from: "   ", to: "x" }] }, ctx), /invalid|non-empty|args/i);
+			await assert.rejects(
+				() => g.set({ entries: [{ from: "a".repeat(81), to: "x" }] }, ctx),
+				/invalid|at most 80|max|args/i,
+			);
+			await assert.rejects(
+				() =>
+					g.set(
+						{
+							entries: Array.from({ length: 101 }, (_, i) => ({ from: `a${i}`, to: `b${i}` })),
+						},
+						ctx,
+					),
+				/invalid|at most 100|args/i,
+			);
+		});
+
+		// Second person sees her own completely separate glossary (zero leakage from owner's dev aliases)
+		await as(spouse, async (ctx) => {
+			const g = await ctx.get(VoiceGlossary, {});
+			assert.deepEqual(await until(g.entries, (v) => Array.isArray(v), within("spouse starts empty", ctx)), []);
+			await g.set({ entries: [{ from: "bu rin", to: "Boorin" }] }, ctx);
+			assert.deepEqual(
+				await until(g.entries, (v) => v.length === 1, within("spouse saved", ctx)),
+				[{ from: "bu rin", to: "Boorin" }],
+			);
+		});
+
+		// Owner's glossary remains untouched by spouse's write
+		await as(owner, async (ctx) => {
+			const g = await ctx.get(VoiceGlossary, {});
+			assert.deepEqual(
+				await until(g.entries, (v) => v.length === 2, within("owner intact", ctx)),
+				[
+					{ from: "bibrom", to: "pi-roam" },
+					{ from: "Play Drive", to: "Playwright" },
+				],
+			);
 		});
 	});
 });

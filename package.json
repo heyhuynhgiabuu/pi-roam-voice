@@ -1,6 +1,6 @@
 {
 	"name": "pi-roam-voice",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"private": true,
 	"description": "Composer dictation, realtime voice conversation, per-session voice & language sync, and answer read-aloud.",
 	"keywords": ["pi-roam-plugin"],

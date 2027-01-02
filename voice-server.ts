@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { Ctx, FacetSelf, PiRoamPrincipal } from "@earendil-works/pi-roam/v1";
 import { Http, type HttpRequest, type HttpResponse } from "@earendil-works/pi-roam/v1/server";
 import { VOICE_STT_PATH, VOICE_STATUS_PATH, VOICE_TTS_PATH } from "./contract.ts";
+import { VoiceGlossaryStore } from "./store.ts";
+import { applyVoiceGlossary, parseVoiceGlossaryJson } from "./voice-helpers.ts";
 
 export type TtsProvider = "vieneu" | "openai";
 
@@ -23,7 +25,7 @@ export type VoiceServerConfig = {
 
 const MAX_TTS_TEXT_CHARS = 1_000;
 const MAX_TTS_RESPONSE_BYTES = 4 * 1024 * 1024;
-const MAX_STT_UPLOAD_BYTES = 4 * 1024 * 1024;
+const MAX_STT_UPLOAD_BYTES = 6 * 1024 * 1024;
 const MAX_CONCURRENT_TTS = 2;
 const MAX_CONCURRENT_STT = 2;
 const VOICE_NAME_RE = /^[\p{L}\p{N} ._()-]{1,80}$/u;
@@ -521,7 +523,8 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 	};
 
 	const handleStt = async (request: HttpRequest, ctx: Ctx): Promise<HttpResponse> => {
-		if ((ctx.principal as PiRoamPrincipal | undefined)?.kind !== "person") {
+		const principal = ctx.principal as PiRoamPrincipal | undefined;
+		if (principal?.kind !== "person") {
 			return { kind: "error", status: 403 };
 		}
 		const cfg = loadVoiceConfig().stt;
@@ -540,7 +543,7 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 		}
 
 		const langParam = request.query.get("lang")?.trim().toLowerCase();
-		const language = langParam === "en" || langParam === "vi" ? langParam : undefined;
+		const language = langParam === "auto" || langParam === "en" || langParam === "vi" ? langParam : undefined;
 		const isPartial = request.query.get("partial") === "1";
 
 		// Reserve slot 2 exclusively for final transcriptions so rolling partials never 429 a final turn.
@@ -561,7 +564,10 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 			form.append("model", cfg.model);
 			form.append("vad_filter", "true");
 			form.append("temperature", "0");
-			if (language !== undefined) form.append("language", language);
+			// Cohere Transcribe 2.0 expects explicit language="auto"; Whisper upstreams auto-detect when language is omitted.
+			if (language !== undefined && (language !== "auto" || /cohere/i.test(cfg.model))) {
+				form.append("language", language);
+			}
 			if (isPartial) form.append("partial", "1");
 
 			const upstream = await fetch(`${cfg.url}/v1/audio/transcriptions`, {
@@ -574,11 +580,30 @@ export function serveVoiceRoutes(self: FacetSelf): void {
 				return { kind: "error", status: 502, message: `Upstream STT failed (${upstream.status})` };
 			}
 			const parsed = (await upstream.json()) as { readonly text?: unknown; readonly skipped?: unknown };
-			const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+			if (parsed.skipped === true) {
+				return {
+					kind: "json",
+					headers: { "Cache-Control": "no-store" },
+					value: { text: "", skipped: true },
+				};
+			}
+			let text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+			if (text.length > 0) {
+				try {
+					const glossaryStore = await ctx.get(VoiceGlossaryStore, {});
+					const rawGlossary = await glossaryStore.read({ person: principal.person }, ctx);
+					const entries = parseVoiceGlossaryJson(rawGlossary);
+					if (entries.length > 0) {
+						text = applyVoiceGlossary(text, entries);
+					}
+				} catch {
+					// Keep raw transcription if personal glossary read fails.
+				}
+			}
 			return {
 				kind: "json",
 				headers: { "Cache-Control": "no-store" },
-				value: parsed.skipped === true ? { text: "", skipped: true } : { text },
+				value: { text },
 			};
 		} catch {
 			return { kind: "error", status: 502, message: "Local STT unreachable" };

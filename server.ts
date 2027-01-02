@@ -1,11 +1,17 @@
 // roam-test: keeps no state
 import { allow, constant, defineFacet, deny, forbidden, invalid } from "@earendil-works/pi-roam/v1";
 import { callerKey, Gives } from "@earendil-works/pi-roam/v1/server";
-import { SessionVoice, VOICE_LANGUAGE_PATTERN } from "./contract.ts";
-import { SessionVoiceStore, serveStore } from "./store.ts";
+import { SessionVoice, VOICE_LANGUAGE_PATTERN, VoiceGlossary } from "./contract.ts";
+import { SessionVoiceStore, serveStore, VoiceGlossaryStore } from "./store.ts";
+import {
+	parseVoiceGlossaryJson,
+	serializeVoiceGlossary,
+	validateVoiceGlossary,
+} from "./voice-helpers.ts";
 import { isSafeVoiceName, serveVoiceRoutes } from "./voice-server.ts";
 
 const VOICE_LANGUAGE_RE = new RegExp(VOICE_LANGUAGE_PATTERN);
+const NOT_PERSON_GLOSSARY = deny("work.voice: only people have a personal voice vocabulary");
 
 function validateVoiceId(raw: string): string {
 	const clean = raw.trim();
@@ -27,6 +33,31 @@ function validateVoiceLanguage(raw: string): string {
 export default defineFacet((host, self) => {
 	serveStore(host);
 	serveVoiceRoutes(self);
+
+	host.serve(
+		VoiceGlossary,
+		(_params, _principal, { person }, objSelf) => {
+			const store = objSelf.get(VoiceGlossaryStore, {});
+			const read = objSelf.liveQuery(store.glossaries.one, { person }, { first: 1 });
+			return {
+				entries: objSelf.derive([read], ([{ rows }]) => [...parseVoiceGlossaryJson(rows[0]?.entriesJson)]),
+				set: async ({ entries }, ctx) => {
+					let normalized: ReturnType<typeof validateVoiceGlossary>;
+					try {
+						normalized = validateVoiceGlossary(entries);
+					} catch (err) {
+						throw invalid("args", err instanceof Error ? err.message : "work.voice: invalid vocabulary entries");
+					}
+					await store.set({ person, entriesJson: serializeVoiceGlossary(normalized) }, ctx);
+					return null;
+				},
+			};
+		},
+		{
+			admit: (_params, principal) =>
+				constant(principal.kind === "person" ? allow({ person: principal.person }) : NOT_PERSON_GLOSSARY),
+		},
+	);
 
 	host.serve(
 		SessionVoice,

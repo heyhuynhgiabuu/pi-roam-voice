@@ -30,7 +30,11 @@ class VoiceEngineRegistry {
 		for (const listener of this.#listeners) listener();
 	}
 
-	register(key: string, engine: ComposerVoiceEngine): () => void {
+	register(
+		key: string,
+		engine: ComposerVoiceEngine,
+		opts?: { readonly onUnmount?: (engine: ComposerVoiceEngine) => void },
+	): () => void {
 		const set = this.#all.get(key) ?? new Set<ComposerVoiceEngine>();
 		set.add(engine);
 		this.#all.set(key, set);
@@ -39,7 +43,11 @@ class VoiceEngineRegistry {
 		this.notify();
 
 		return () => {
-			engine.stop();
+			if (opts?.onUnmount !== undefined) {
+				opts.onUnmount(engine);
+			} else {
+				engine.stop();
+			}
 			set.delete(engine);
 			if (set.size === 0) {
 				this.#all.delete(key);
@@ -52,20 +60,25 @@ class VoiceEngineRegistry {
 	}
 
 	/**
-	 * Resolves the active engine for `key` across split panes: prefers any running, dictating,
-	 * blocked, or errored engine, falling back to the most recently mounted engine.
+	 * Resolves the active engine for `key` across split panes: prioritizes an actively running or
+	 * dictating engine over any sibling with a sticky error/retry banner, falling back to blocked/errored
+	 * and finally the most recently mounted engine.
 	 */
 	get(key: string): ComposerVoiceEngine | undefined {
 		const set = this.#all.get(key);
 		if (set === undefined || set.size === 0) return undefined;
+		let errored: ComposerVoiceEngine | undefined;
 		let latest: ComposerVoiceEngine | undefined;
 		for (const engine of set) {
-			if (engine.mode !== "off" || engine.audioBlocked || engine.error !== undefined) {
+			if (engine.mode !== "off") {
 				return engine;
+			}
+			if (errored === undefined && (engine.audioBlocked || engine.error !== undefined)) {
+				errored = engine;
 			}
 			latest = engine;
 		}
-		return latest;
+		return errored ?? latest;
 	}
 
 	/** Finds any active voice engine belonging to `session` across conversations. */

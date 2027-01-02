@@ -1,13 +1,14 @@
 import { Button, Text } from "@earendil-works/elanor-react";
 import { useMessages } from "@earendil-works/pi-roam/v1/web";
-import { useState } from "react";
+import { type FormEvent, useState } from "react";
 import { messages } from "../messages.ts";
-import { deriveSttEngineLabel } from "../voice-helpers.ts";
+import { deriveSttEngineLabel, MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_TERM_CHARS } from "../voice-helpers.ts";
 import styles from "./voice.module.css";
 import { VoicePickerModal } from "./voice-picker-modal.tsx";
 import {
 	type AudioInputDevice,
 	useAudioInputs,
+	useVoiceGlossary,
 	useVoicePreferences,
 	useVoiceStatus,
 	type VoicePreferences,
@@ -146,6 +147,111 @@ export function SessionVoiceSettingsImpl({ session, label, simpleStatus = false 
 	);
 }
 
+function VoiceGlossaryDisclosure() {
+	const { t } = useMessages(messages);
+	const { ready, saving, entries, error, saveEntries } = useVoiceGlossary();
+	const [fromValue, setFromValue] = useState("");
+	const [toValue, setToValue] = useState("");
+
+	const normKey = (s: string) => s.normalize("NFC").toLowerCase();
+	const trimmedFrom = fromValue.normalize("NFC").replace(/\s+/g, " ").trim();
+	const trimmedTo = toValue.normalize("NFC").replace(/\s+/g, " ").trim();
+	const alreadyExists = trimmedFrom.length > 0 && entries.some((item) => normKey(item.from) === normKey(trimmedFrom));
+	const canAdd =
+		ready &&
+		!saving &&
+		trimmedFrom.length > 0 &&
+		trimmedTo.length > 0 &&
+		(entries.length < MAX_GLOSSARY_ENTRIES || alreadyExists);
+
+	const handleAdd = async (event: FormEvent) => {
+		event.preventDefault();
+		if (!canAdd) return;
+		const key = normKey(trimmedFrom);
+		const filtered = entries.filter((item) => normKey(item.from) !== key);
+		const ok = await saveEntries([...filtered, { from: trimmedFrom, to: trimmedTo }]);
+		if (ok) {
+			setFromValue("");
+			setToValue("");
+		}
+	};
+
+	const handleRemove = async (from: string) => {
+		if (!ready || saving) return;
+		const key = normKey(from);
+		await saveEntries(entries.filter((item) => normKey(item.from) !== key));
+	};
+
+	return (
+		<details className={styles.glossaryDetails} data-voice-glossary="">
+			<summary className={styles.glossarySummary}>
+				<span>{t("voiceGlossaryTitle")}</span>
+				{entries.length > 0 && <span className={styles.glossaryCount}>{entries.length}</span>}
+			</summary>
+			<div className={styles.glossaryBody}>
+				<Text className={styles.panelHint}>{t("voiceGlossaryHint")}</Text>
+
+				<form className={styles.glossaryForm} onSubmit={(e) => void handleAdd(e)}>
+					<input
+						aria-label={t("voiceGlossaryFromPlaceholder")}
+						className={styles.glossaryInput}
+						maxLength={MAX_GLOSSARY_TERM_CHARS}
+						onChange={(e) => setFromValue(e.target.value)}
+						placeholder={t("voiceGlossaryFromPlaceholder")}
+						type="text"
+						value={fromValue}
+					/>
+					<input
+						aria-label={t("voiceGlossaryToPlaceholder")}
+						className={styles.glossaryInput}
+						maxLength={MAX_GLOSSARY_TERM_CHARS}
+						onChange={(e) => setToValue(e.target.value)}
+						placeholder={t("voiceGlossaryToPlaceholder")}
+						type="text"
+						value={toValue}
+					/>
+					<Button density="compact" disabled={!canAdd} hierarchy="secondary" type="submit">
+						{t("voiceGlossaryAdd")}
+					</Button>
+				</form>
+
+				{error !== undefined && (
+					<Text className={styles.glossaryError} role="alert">
+						{t("voiceGlossarySaveFailed")}
+					</Text>
+				)}
+
+				{entries.length === 0 ? (
+					<Text className={styles.panelHint}>{t("voiceGlossaryEmpty")}</Text>
+				) : (
+					<ul className={styles.glossaryList}>
+						{entries.map((item) => (
+							<li className={styles.glossaryRow} key={item.from.toLowerCase()}>
+								<span className={styles.glossaryPair}>
+									<span className={styles.glossaryFrom}>{item.from}</span>
+									<span aria-hidden="true" className={styles.glossaryArrow}>
+										→
+									</span>
+									<span className={styles.glossaryTo}>{item.to}</span>
+								</span>
+								<button
+									aria-label={`${t("voiceGlossaryRemove")}: ${item.from}`}
+									className={styles.glossaryRemoveBtn}
+									disabled={saving}
+									onClick={() => void handleRemove(item.from)}
+									type="button"
+								>
+									×
+								</button>
+							</li>
+						))}
+					</ul>
+				)}
+			</div>
+		</details>
+	);
+}
+
 /** Global "Settings -> Voice" preference section shared across Coding sessions and companion apps. */
 export function VoiceSettingsSection() {
 	const { prefs, updatePrefs } = useVoicePreferences(undefined);
@@ -162,6 +268,8 @@ export function VoiceSettingsSection() {
 				prefs={prefs}
 				status={status}
 			/>
+
+			<VoiceGlossaryDisclosure />
 
 			{pickerOpen && (
 				<VoicePickerModal

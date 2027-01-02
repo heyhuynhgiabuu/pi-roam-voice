@@ -1,8 +1,8 @@
 import { PAGE_SIGN_IN_STORAGE, type SessionId, SIGN_IN_STORAGE } from "@earendil-works/pi-roam/v1";
 import { useAction, useHeld } from "@earendil-works/pi-roam/v1/web";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { SessionVoice, VOICE_STATUS_PATH } from "../contract.ts";
-import type { VoiceLang } from "../voice-helpers.ts";
+import { SessionVoice, VOICE_STATUS_PATH, VoiceGlossary } from "../contract.ts";
+import type { VoiceGlossaryEntry, VoiceLang } from "../voice-helpers.ts";
 
 export function signedInHeaders(): Record<string, string> {
 	try {
@@ -390,4 +390,46 @@ export function useAudioInputs(): {
 	}, [refresh]);
 
 	return { devices, refresh };
+}
+
+const GLOSSARY_READ = ["entries"] as const;
+const EMPTY_GLOSSARY_PARAMS = {};
+
+/** Per-person synced voice vocabulary entries for Settings -> Voice. */
+export function useVoiceGlossary(): {
+	readonly ready: boolean;
+	readonly saving: boolean;
+	readonly entries: readonly VoiceGlossaryEntry[];
+	readonly error: string | undefined;
+	readonly saveEntries: (next: readonly VoiceGlossaryEntry[]) => Promise<boolean>;
+} {
+	const hold = useHeld(VoiceGlossary, EMPTY_GLOSSARY_PARAMS, GLOSSARY_READ);
+	const action = useAction();
+	const [saving, setSaving] = useState(false);
+	const [error, setError] = useState<string | undefined>(undefined);
+
+	const ready = hold.kind === "ready";
+	const entries = ready ? hold.held.data.entries : [];
+	const plain = ready ? hold.held.plain : undefined;
+
+	const saveEntries = useCallback(
+		async (next: readonly VoiceGlossaryEntry[]): Promise<boolean> => {
+			if (plain === undefined) return false;
+			setSaving(true);
+			setError(undefined);
+			try {
+				const res = await action.overlap((ctx) => plain.set({ entries: [...next] }, ctx));
+				if (res.kind !== "done") {
+					setError(res.kind === "failed" ? res.error : "Failed to save vocabulary");
+					return false;
+				}
+				return true;
+			} finally {
+				setSaving(false);
+			}
+		},
+		[plain, action.overlap],
+	);
+
+	return { ready, saving, entries, error, saveEntries };
 }

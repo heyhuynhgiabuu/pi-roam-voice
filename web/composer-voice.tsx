@@ -4,10 +4,15 @@ import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
 import { AgentConversation } from "@earendil-works/pi-roam/v1/sessions";
 import { type Action, type Held, useAction, useHeld, useMessages } from "@earendil-works/pi-roam/v1/web";
 import type { ComposerButtonProps } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useSyncExternalStore } from "react";
 import { VoiceMode } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { extractTrailingCaption } from "../voice-helpers.ts";
+import {
+	attachDictateAutoStopOnSend,
+	shouldCancelDictateOnEscape,
+	shouldFocusComposer,
+} from "./voice/dictate-dom.ts";
 import {
 	callVoiceAction,
 	ComposerVoiceEngine,
@@ -15,9 +20,10 @@ import {
 	isCoarsePointerDevice,
 	type VoiceChatTarget,
 } from "./voice/engine.ts";
+import { clearKeptRealtime, readKeptRealtime, writeKeptRealtime } from "./voice/kept.ts";
 import { composerVoiceKey, voiceEngineRegistry } from "./voice/registry.ts";
 import styles from "./voice.module.css";
-import { MicGlyph, MicOffGlyph, PhoneOffGlyph, StopSquareGlyph } from "./voice-icons.tsx";
+import { DictateGlyph, MicGlyph, MicOffGlyph } from "./voice-icons.tsx";
 import { useVoicePreferences, useVoiceStatus } from "./voice-prefs.ts";
 
 const NO_READ = [] as const;
@@ -72,6 +78,54 @@ function blurKeyboardOnTouch(): void {
 	if (active instanceof HTMLElement) active.blur();
 }
 
+/** Cancels active Dictate recording on desktop Escape without interfering with IME or open popups/dialogs. */
+function useDictateEscape(engine: ComposerVoiceEngine, dictating: boolean): void {
+	useEffect(() => {
+		if (!dictating) return;
+		const onKeyDown = (event: KeyboardEvent) => {
+			const doc = typeof document === "undefined" ? undefined : document;
+			if (!shouldCancelDictateOnEscape(event, doc)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			engine.cancelDictate();
+		};
+		window.addEventListener("keydown", onKeyDown, { capture: true });
+		return () => window.removeEventListener("keydown", onKeyDown, { capture: true });
+	}, [engine, dictating]);
+}
+
+function focusComposerIfInPanel(controlRef: RefObject<HTMLElement | null>, focus: () => void): void {
+	if (typeof document === "undefined") {
+		focus();
+		return;
+	}
+	const panel = controlRef.current?.closest("[data-composer]");
+	if (shouldFocusComposer(panel, document.activeElement, document.body)) {
+		focus();
+	}
+}
+
+/**
+ * Stops active continuous Dictate immediately when *this* composer submits (via Send click,
+ * SendMenu Steer/Queue item, or keyboard Send shortcut) while ignoring Backspace/Cut/Undo clears.
+ */
+function useDictateAutoStopOnSend(
+	engine: ComposerVoiceEngine,
+	dictating: boolean,
+	controlRef: RefObject<HTMLElement | null>,
+): void {
+	useEffect(() => {
+		if (!dictating || typeof document === "undefined") return;
+		const panel = controlRef.current?.closest<HTMLElement>("[data-composer]");
+		if (panel === null || panel === undefined) return;
+		return attachDictateAutoStopOnSend({
+			panel,
+			doc: document,
+			onCancel: () => engine.cancelDictate(),
+		});
+	}, [engine, dictating, controlRef]);
+}
+
 /**
  * Single composer `controls` entry beside Send (`↑`):
  * - Session conversation: `[Dictate, Orb]` when idle -> `[Mute, Pulsing Orb]` when realtime is active.
@@ -104,10 +158,11 @@ function DraftDictateControl({
 	const { prefs } = useVoicePreferences(undefined);
 	const status = useVoiceStatus();
 	const [, rerender] = useReducer((n: number) => n + 1, 0);
+	const controlRef = useRef<HTMLSpanElement>(null);
 
-	const nowRef = useRef({ prefs, status });
+	const nowRef = useRef({ prefs, status, insert, focus });
 	useLayoutEffect(() => {
-		nowRef.current = { prefs, status };
+		nowRef.current = { prefs, status, insert, focus };
 	});
 
 	const engine = useMemo(
@@ -128,11 +183,14 @@ function DraftDictateControl({
 	useEffect(() => voiceEngineRegistry.register(key, engine), [engine, key]);
 
 	const dictating = engine.dictating;
+	const dictateAttr = dictating ? (engine.dictateDraining ? "draining" : "on") : "off";
+	useDictateEscape(engine, dictating);
+	useDictateAutoStopOnSend(engine, dictating, controlRef);
 	const label = dictating ? t("stopDictating") : t("dictateMessage");
 	const hasError = engine.error !== undefined;
 
 	return (
-		<span className={styles.composerVoiceControl} data-voice-controls="" data-voice-mode={engine.mode}>
+		<span className={styles.composerVoiceControl} data-voice-controls="" data-voice-mode={engine.mode} ref={controlRef}>
 			<Tooltip.Root>
 				<Tooltip.Trigger
 					render={
@@ -140,20 +198,21 @@ function DraftDictateControl({
 							aria-label={label}
 							aria-pressed={dictating}
 							className={dictating ? styles.composerVoiceDictateActive : styles.composerVoiceBtn}
-							data-voice-dictate={dictating ? "on" : "off"}
+							data-voice-dictate={dictateAttr}
 							density="default"
 							hierarchy="tertiary"
 							onClick={() => {
+								clearKeptRealtime();
 								voiceEngineRegistry.stopAllExcept(engine);
 								engine.toggleDictate({
-									insert: (text) => insert(text),
-									focus,
+									insert: (text) => nowRef.current.insert(text),
+									focus: () => focusComposerIfInPanel(controlRef, () => nowRef.current.focus()),
 								});
 							}}
 						/>
 					}
 				>
-					<MicGlyph />
+					<DictateGlyph />
 					{hasError && <span aria-hidden="true" className={styles.composerVoiceDot} />}
 				</Tooltip.Trigger>
 				<Tooltip.Portal>
@@ -187,11 +246,14 @@ function SessionComposerVoiceControl({
 	const [, rerender] = useReducer((n: number) => n + 1, 0);
 
 	const { overlap: chatRun } = useAction(feed);
+	const controlRef = useRef<HTMLSpanElement>(null);
 
-	const nowRef = useRef({ feed, chatRun, prefs, status });
+	const nowRef = useRef({ feed, chatRun, prefs, status, insert, focus });
 	useLayoutEffect(() => {
-		nowRef.current = { feed, chatRun, prefs, status };
+		nowRef.current = { feed, chatRun, prefs, status, insert, focus };
 	});
+
+	const key = composerVoiceKey(session, conversation);
 
 	const engine = useMemo(
 		() =>
@@ -203,8 +265,11 @@ function SessionComposerVoiceControl({
 					rerender();
 					voiceEngineRegistry.notify();
 				},
+				{
+					onExplicitStop: () => clearKeptRealtime(key),
+				},
 			),
-		[],
+		[key],
 	);
 
 	// Hold worker VoiceMode strictly while Realtime Voice Mode is running (zero idle worker overhead,
@@ -214,8 +279,52 @@ function SessionComposerVoiceControl({
 	const modeHandle = modeHold.kind === "ready" ? modeHold.held.can.send : undefined;
 	const { overlap: modeRun } = useAction(modeHandle);
 
-	const key = composerVoiceKey(session, conversation);
-	useEffect(() => voiceEngineRegistry.register(key, engine), [engine, key]);
+	useEffect(() => {
+		const unregister = voiceEngineRegistry.register(key, engine, {
+			onUnmount: (eng) => {
+				const snap = eng.suspendForUnmount();
+				if (snap !== undefined) {
+					writeKeptRealtime({ key, ...snap, savedAt: Date.now() });
+				}
+			},
+		});
+
+		const onPageHide = () => {
+			const snap = engine.suspendForUnmount();
+			if (snap !== undefined) {
+				writeKeptRealtime({ key, ...snap, savedAt: Date.now() });
+			}
+		};
+		const onPageShow = (event: PageTransitionEvent) => {
+			if (!event.persisted || nowRef.current.status === undefined || engine.mode !== "off") return;
+			const saved = readKeptRealtime(key);
+			if (saved === undefined || voiceEngineRegistry.get(key)?.mode === "realtime") return;
+			voiceEngineRegistry.stopAllExcept(engine);
+			engine.resumeRealtime(saved);
+		};
+		if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+			window.addEventListener("pagehide", onPageHide);
+			window.addEventListener("pageshow", onPageShow);
+		}
+
+		return () => {
+			if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+				window.removeEventListener("pagehide", onPageHide);
+				window.removeEventListener("pageshow", onPageShow);
+			}
+			unregister();
+		};
+	}, [engine, key]);
+
+	// Wait for /voice/status before auto-resuming so local STT is selected instead of falling back to Web Speech.
+	useEffect(() => {
+		if (status === undefined || engine.mode !== "off") return;
+		const saved = readKeptRealtime(key);
+		if (saved === undefined) return;
+		if (voiceEngineRegistry.get(key)?.mode === "realtime") return;
+		voiceEngineRegistry.stopAllExcept(engine);
+		engine.resumeRealtime(saved);
+	}, [engine, key, status]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: engine reads latest feed via nowRef.
 	useEffect(() => engine.rebind(), [engine, feed]);
@@ -254,16 +363,19 @@ function SessionComposerVoiceControl({
 		if (!blocked) return;
 		const onTouch = (event: PointerEvent) => {
 			const target = event.target;
-			if (target instanceof Element && target.closest("[data-voice-orb-btn], [data-voice-below]") !== null) {
+			if (target instanceof Element && target.closest("[data-voice-controls], [data-voice-below]") !== null) {
 				return;
 			}
-			engine.unblock();
+			engine.unblock({ passive: true });
 		};
 		addEventListener("pointerdown", onTouch, { capture: true });
 		return () => removeEventListener("pointerdown", onTouch, { capture: true });
 	}, [blocked, engine]);
 
 	const dictating = engine.dictating;
+	const dictateAttr = !running && dictating ? (engine.dictateDraining ? "draining" : "on") : "off";
+	useDictateEscape(engine, dictating);
+	useDictateAutoStopOnSend(engine, dictating, controlRef);
 	const muted = engine.muted;
 	const phase = engine.phase;
 	const hasError = engine.error !== undefined || phase === "error";
@@ -291,21 +403,33 @@ function SessionComposerVoiceControl({
 	const handleMicClick = () => {
 		if (running) {
 			engine.setMuted(!muted);
+			const snap = engine.snapshotKeptState();
+			if (snap !== undefined) {
+				writeKeptRealtime({ key, ...snap, savedAt: Date.now() });
+			}
 			return;
 		}
+		clearKeptRealtime();
 		voiceEngineRegistry.stopAllExcept(engine);
 		engine.toggleDictate({
-			insert: (text) => insert(text),
-			focus,
+			insert: (text) => nowRef.current.insert(text),
+			focus: () => focusComposerIfInPanel(controlRef, () => nowRef.current.focus()),
 		});
 	};
 
 	const handleOrbClick = () => {
-		if (!running) {
+		const starting = !running;
+		if (starting) {
 			blurKeyboardOnTouch();
 			voiceEngineRegistry.stopAllExcept(engine);
 		}
 		engine.toggleRealtime();
+		if (starting) {
+			const snap = engine.snapshotKeptState();
+			if (snap !== undefined) {
+				writeKeptRealtime({ key, ...snap, savedAt: Date.now() });
+			}
+		}
 	};
 
 	return (
@@ -314,6 +438,7 @@ function SessionComposerVoiceControl({
 			data-voice-controls=""
 			data-voice-mode={engine.mode}
 			data-voice-phase={phase}
+			ref={controlRef}
 		>
 			<Tooltip.Root>
 				<Tooltip.Trigger
@@ -328,7 +453,7 @@ function SessionComposerVoiceControl({
 										? styles.composerVoiceDictateActive
 										: styles.composerVoiceBtn
 							}
-							data-voice-dictate={!running && dictating ? "on" : "off"}
+							data-voice-dictate={dictateAttr}
 							data-voice-mute={running && muted ? "on" : "off"}
 							density="default"
 							hierarchy="tertiary"
@@ -336,7 +461,7 @@ function SessionComposerVoiceControl({
 						/>
 					}
 				>
-					{running && muted ? <MicOffGlyph /> : <MicGlyph />}
+					{running ? muted ? <MicOffGlyph /> : <MicGlyph /> : <DictateGlyph />}
 				</Tooltip.Trigger>
 				<Tooltip.Portal>
 					<Tooltip.Positioner side="top">
@@ -345,35 +470,37 @@ function SessionComposerVoiceControl({
 				</Tooltip.Portal>
 			</Tooltip.Root>
 
-			<Tooltip.Root>
-				<Tooltip.Trigger
-					render={
-						<IconButton
-							aria-label={orbLabel}
-							aria-pressed={running}
-							className={styles.composerVoiceBtn}
-							data-voice-orb-btn={running ? "on" : "off"}
-							density="default"
-							hierarchy="tertiary"
-							onClick={handleOrbClick}
+			{(!dictating || running) && (
+				<Tooltip.Root>
+					<Tooltip.Trigger
+						render={
+							<IconButton
+								aria-label={orbLabel}
+								aria-pressed={running}
+								className={styles.composerVoiceBtn}
+								data-voice-orb-btn={running ? "on" : "off"}
+								density="default"
+								hierarchy="tertiary"
+								onClick={handleOrbClick}
+							/>
+						}
+					>
+						<span
+							aria-hidden="true"
+							className={styles.composerVoiceOrb}
+							data-active={running ? "1" : "0"}
+							data-phase={running ? phase : "off"}
+							ref={orbRef}
 						/>
-					}
-				>
-					<span
-						aria-hidden="true"
-						className={styles.composerVoiceOrb}
-						data-active={running ? "1" : "0"}
-						data-phase={running ? phase : "off"}
-						ref={orbRef}
-					/>
-					{hasError && <span aria-hidden="true" className={styles.composerVoiceDot} />}
-				</Tooltip.Trigger>
-				<Tooltip.Portal>
-					<Tooltip.Positioner side="top">
-						<Tooltip.Popup>{orbTitle}</Tooltip.Popup>
-					</Tooltip.Positioner>
-				</Tooltip.Portal>
-			</Tooltip.Root>
+						{hasError && <span aria-hidden="true" className={styles.composerVoiceDot} />}
+					</Tooltip.Trigger>
+					<Tooltip.Portal>
+						<Tooltip.Positioner side="top">
+							<Tooltip.Popup>{orbTitle}</Tooltip.Popup>
+						</Tooltip.Positioner>
+					</Tooltip.Portal>
+				</Tooltip.Root>
+			)}
 		</span>
 	);
 }
@@ -381,9 +508,8 @@ function SessionComposerVoiceControl({
 /**
  * Composer `slot: "below"` view:
  * - Returns `null` when idle so `.below` takes zero height.
- * - Shows a compact single-line live caption during Dictate or concise error notice.
- * - Shows ONE slim single-line bar during Realtime Voice (status dot + concise human status/caption
- *   + Stop while reading + End), keeping chat completely unobstructed.
+ * - Shows a borderless single-line live caption during Dictate or Realtime Voice
+ *   (with quiet inline Stop / End text actions during Realtime), and concise error/retry notices.
  */
 export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 	const { t } = useMessages(messages);
@@ -398,14 +524,18 @@ export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 		const toolActivity = engine.toolActivityFor(prefs.lang);
 		const rawCaption = engine.caption.length > 0 ? engine.caption : engine.spokenCaption;
 		const trailingCaption = extractTrailingCaption(rawCaption, 96);
+		const displayCaption =
+			engine.holding && trailingCaption.length > 0 && !trailingCaption.endsWith("…")
+				? `${trailingCaption}…`
+				: trailingCaption;
 
 		const primaryText =
 			toolActivity !== undefined && (engine.phase === "working" || engine.speakingFiller)
 				? toolActivity.label
 				: engine.muted && engine.phase === "listening"
 					? t("voiceMicMuted")
-					: trailingCaption.length > 0
-						? trailingCaption
+					: displayCaption.length > 0
+						? displayCaption
 						: phaseTooltip(engine.phase, t);
 
 		return (
@@ -439,52 +569,88 @@ export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 					</div>
 				) : null}
 
-				<div className={styles.composerVoiceStrip}>
-					<div className={styles.composerVoiceStripLead}>
-						<span aria-hidden="true" className={styles.composerVoiceBelowDot} data-phase={engine.phase} />
-						<span aria-live="polite" className={styles.composerVoiceBelowText} data-voice-caption="">
-							{primaryText}
-						</span>
-					</div>
+				<div className={styles.composerVoiceRealtimeLine}>
+					<span aria-hidden="true" className={styles.composerVoiceBelowDot} data-phase={engine.phase} />
+					<span className={styles.composerVoiceBelowText} data-voice-caption="">
+						{primaryText}
+					</span>
 
-					<div className={styles.composerVoiceStripActions}>
-						{engine.reading && (
+					{engine.reading && (
+						<>
+							<span aria-hidden="true" className={styles.composerVoiceRealtimeSep}>
+								·
+							</span>
 							<button
 								aria-label={t("interruptSpeech")}
-								className={styles.composerVoiceChipBtn}
+								className={styles.composerVoiceLinkBtn}
 								data-voice-interrupt=""
 								onClick={() => engine.interrupt()}
 								type="button"
 							>
-								<StopSquareGlyph />
-								<span>{t("interruptSpeech")}</span>
+								{t("voiceInterruptShort")}
 							</button>
-						)}
+						</>
+					)}
 
-						<button
-							aria-label={t("stopVoiceCall")}
-							className={styles.composerVoiceEndBtn}
-							data-voice-end=""
-							onClick={() => engine.stop()}
-							type="button"
-						>
-							<PhoneOffGlyph />
-							<span>{t("voiceEndShort")}</span>
-						</button>
-					</div>
+					<span aria-hidden="true" className={styles.composerVoiceRealtimeSep}>
+						·
+					</span>
+					<button
+						aria-label={t("stopVoiceCall")}
+						className={styles.composerVoiceLinkEndBtn}
+						data-voice-end=""
+						onClick={() => engine.stop()}
+						type="button"
+					>
+						{t("voiceEndShort")}
+					</button>
 				</div>
 			</div>
 		);
 	}
 
-	if (engine.error !== undefined && (engine.mode !== "off" || engine.phase === "error")) {
+	if (engine.dictating) {
+		const liveText = extractTrailingCaption(engine.caption, 96);
+		const text =
+			liveText.length > 0
+				? liveText
+				: engine.phase === "transcribing"
+					? t("voiceTranscribing")
+					: t("voiceListening");
+
 		return (
-			<div className={styles.composerVoiceBelowError} data-voice-below="error" role="alert">
+			<div className={styles.composerVoiceBelow} data-voice-below={engine.phase}>
+				<span aria-hidden="true" className={styles.composerVoiceBelowDot} data-phase={engine.phase} />
+				<span className={styles.composerVoiceBelowText} data-voice-caption="">
+					{text}
+				</span>
+			</div>
+		);
+	}
+
+	if (engine.error !== undefined && (engine.mode !== "off" || engine.phase === "error" || engine.canRetryDictate)) {
+		return (
+			<div
+				className={styles.composerVoiceBelowError}
+				data-voice-below={engine.canRetryDictate ? "retry" : "error"}
+				role="alert"
+			>
 				<span className={styles.composerVoiceBelowText}>{engine.error}</span>
+				{engine.canRetryDictate && (
+					<button
+						className={styles.composerVoiceRetryBtn}
+						data-voice-dictate-retry=""
+						onClick={() => engine.retryDictate()}
+						type="button"
+					>
+						{t("voiceRetry")}
+					</button>
+				)}
 				<button
 					aria-label={t("voiceDismiss")}
 					className={styles.composerVoiceBelowAction}
-					onClick={() => engine.clearError()}
+					data-voice-dismiss=""
+					onClick={() => (engine.canRetryDictate ? engine.dismissRetry() : engine.clearError())}
 					type="button"
 				>
 					×
@@ -493,27 +659,5 @@ export function ComposerVoiceStatus({ where }: ComposerButtonProps) {
 		);
 	}
 
-	const liveText = extractTrailingCaption(engine.caption, 96);
-	const showLiveLine = liveText.length > 0 || engine.phase === "transcribing" || engine.dictating;
-	if (!showLiveLine) return null;
-
-	const text =
-		liveText.length > 0
-			? liveText
-			: engine.phase === "transcribing"
-				? t("voiceTranscribing")
-				: t("voiceListening");
-
-	return (
-		<div
-			aria-live="polite"
-			className={styles.composerVoiceBelow}
-			data-voice-below={engine.dictating ? "dictate" : engine.phase}
-		>
-			<span aria-hidden="true" className={styles.composerVoiceBelowDot} data-phase={engine.phase} />
-			<span className={styles.composerVoiceBelowText} data-voice-caption="">
-				{text}
-			</span>
-		</div>
-	);
+	return null;
 }
